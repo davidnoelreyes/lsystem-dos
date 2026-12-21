@@ -1,0 +1,25 @@
+# Build outputs
+/build/
+/target/
+*.log
+*.out
+*.ppm
+/tmp/
+
+# QEMU/serial logs
+serial*.log
+build/serial-*.log
+
+# Local env/temp
+.DS_Store
+*.swp
+*.swo
+
+# Toolchain local
+/.toolchain/
+/.cargo/
+
+# Nested build dirs
+**/target/
+**/node_modules/
+**/.DS_Store

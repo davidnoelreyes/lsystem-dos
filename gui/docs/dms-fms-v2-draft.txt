@@ -1,0 +1,170 @@
+                               DMS/FMS v2 
+                               ----------
+
+           Last modified by: Julien Etelain <julien@pmad.net>, Point Mad
+                                 on
+                          18-07-2004 16:08
+
+           Document version: Work In Progress
+
+
+Introduction:
+-------------
+
+oZone use a classic "windows/unix" file assosciation system in FMS. But the DMS system
+allow all apps to share codecs and apps are not relative to any file type. The goal of DMS/FMS v2
+is to make a more coherant approach of file and data management.
+
+ 
+I/ Basics
+---------
+
+Each file extention is assosciate not to an application but to a CODEC family. A file extention must
+refer to ONLY one codec.
+The CODEC family is linked to sub-CODECS specific to each supported DATA TYPES.
+DATA TYPES have differents actions (refering to apps), some icons, and some plug-ins.
+
+File extention #1 -+          +-> sub-codec #1
+File extention #2 -+-> CODEC -+-> sub-codec #2               +-> Generic icons
+Codec ID (unique) -+          +-> sub-codec #3 -> Data Type -+-> Plug-ins (properties, preview...)
+                              +-> Icons (extraction, static) +-+-> Action #1 -> Internal runner
+                              +-> Plug-ins                   +-> Action #2 -> Application
+|                                                    ||                                           |
++----------------------------------------------------++-------------------------------------------+
+                        DMS                                             FMS
+
+Some Generic sub-codecs must be avaible (genreric ascii, generic binary ...)
+
+
+II/ Technicals specifications AND C HEADERS
+-------------------------------------------
+
+Codec and file types must have an unique constant 32-bits identifier.
+
+
+	a) File extention & Mime type
+
+typedef struct TFExt {
+
+	l_text 	Extention;
+
+	l_ulong	CodecId;
+	
+} TFExt, *PFExt;
+
+typedef struct TMimeDat {
+
+	l_text 	MimeType;
+
+	l_ulong	CodecId;
+	
+} TMimeDat, *PMimeDat;
+
+	b) Codec
+
+typedef struct TCodec {
+	l_text 	Name;
+	l_ulong	CodecId;
+	PList 	SubCodecs;
+
+	PIcon Default;
+	
+	PIcon (*GetIcons) ( PFileInfo i );
+	
+	l_text DefaultExtention;
+	l_text DefaultMimeType;
+	l_ulong FavoriteType;
+	l_ulong Flags;
+} TCodec, *PCodec;
+
+
+	c) Sub codec
+
+	To support executables you may use "virtual codecs and sub-codecs" to assosciate
+an extention to an executable data type ( TYPE_DYNLD, TYPE_DOSEXE ...)
+	
+
+typedef struct TSubCodec {
+
+	l_ulong TypeId;
+	l_ulong CodecId;
+	l_ulong	Flags;
+	l_bool	(*SaveToFile)( l_text file, l_ptr  Data, l_ulong *ExtraSave );
+	l_bool	(*LoadFromFile)( l_text file, l_ptr *Data, l_ulong *ExtraLoad );
+	l_bool	(*Save)( PFile file, l_ptr  Data, l_ulong *EndOffset, l_ulong *ExtraSave );
+	l_bool	(*Load)( PFile file, l_ptr *Data, l_ulong *EndOffset, l_ulong *ExtraLoad );
+	l_ulong	*DefaultExtraSave;	
+	l_ulong	*DefaultExtraLoad;
+	l_text	ExtraSaveSetApp;
+	l_text	ExtraLoadSetApp;
+
+} TSubCodec, *PSubCodec;
+
+	d) Data type
+
+typedef struct TDataTypeMan  {
+	l_ulong TypeId;
+	void 	(*Free) ( void* Data );
+	void*   (*Duplicate) ( void*Data );
+	PSubCodec DefaultSubcodec;
+} TDataTypeMan, *PDataTypeMan;
+
+
+
+typedef struct TDataTypeEx {
+
+	l_ulong  TypeId;
+
+	l_text   TypeName;
+	
+	PIcon Default;
+	PIcon (*GetIcons) ( PFileInfo i );
+
+	
+	PList Actions;
+
+	l_ulong Flags;
+	
+} TDataTypeEx, *PDataTypeEx;
+
+
+	e) Action
+
+	To organise actions each one have a "FavoriteWeight". Actions are organised by decreasing weight.
+	
+typedef struct TDTAction  {
+
+
+	l_ulong ActionMsg;
+	l_text  Name;
+	l_text  Runner;
+	l_bool  (*Run) ( PFileInfo f, l_text ex );
+
+	l_ulong FavoriteWeight;
+	
+} TDTAction, *PDTAction;
+
+
+III/ Registry storage
+--------------------
+
+	a) DMS Related
+	
+	DMS / Extentions / [File Extention] = Codec Id (long)
+	DMS / Codecs / Libraries / [Codec Id hexa]  = Library UID
+	DMS / Codecs / Codecs / [Codec Id hexa] = Codec name
+	DMS / Codecs / Codecs / [Codec Id hexa] / [Virtual Sub-Codec id (random)] = Data type (long) or Internal real sub-codec id (text)
+	DMS / Codecs / Codecs / [Codec Id hexa] / Icon16
+	DMS / Codecs / Codecs / [Codec Id hexa] / Icon32
+	DMS / Codecs / Codecs / [Codec Id hexa] / Icon48
+	DMS / Codecs / Codecs / [Codec Id hexa] / FavoriteType = Type Id (long)
+
+	b) FMS Related
+	
+	
+	FMS / [Data Type (hexa code)] = Name
+	FMS / [Data Type (hexa code)] / Icon16
+	FMS / [Data Type (hexa code)] / Icon32	
+	FMS / [Data Type (hexa code)] / Icon48
+	FMS / [Data Type (hexa code)] / Actions / [Name] = Application filename (text)
+	FMS / [Data Type (hexa code)] / Actions / [Name] / FavoriteWeight

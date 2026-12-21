@@ -1,0 +1,80 @@
+                               DynLD Specs 
+                               -----------
+
+           Last modified by: Julien Etelain <julien@pmad.net>, Point Mad
+                                 on
+                          03-07-2004 20:00
+
+           Document version: Work In Progress
+
+See "standart storage methods" section "string in a binary file" for methode used to store texts
+
+I/ Introduction
+----------------
+DynLd provide a simple dynamic loader in a 32 bits interface using a global common segment.
+
+See <dynld.h> for details on constants and declarations.
+
+II/ File structure
+------------------
+
+  +-------------------+
+  | Header            |
+  +-------------------+ 
+  | Application Name  |
+  +-------------------+
+  | Data              |
+  +-------------------+
+  | Importations      |
+  +-------------------+
+  | Relocations       |
+  +-------------------+
+  | Ressource         |
+  +-------------------+
+
+III/ Header
+-----------
+
+IV/ Application name
+--------------------
+
+V/ Data
+-------
+
+VI/ Importations
+----------------
+
+VII/ Relocations
+----------------
+
+  1/ Storage
+  ----------
+The relocation segment is table of TDynLdReloc structures.
+
+typedef struct TDynLdReloc
+{
+	l_ulong	Type;
+	l_ulong	Address;
+	l_ulong	Symbol;
+} TDynLdReloc, *PDynLdReloc;
+
+
+Type    : absolute or relative relocation.
+Address : adress of the relocation from the start of the application data.
+Symbol  : identifier of the symbol. If it is an external symbol, this symbol will be present in importations table.
+
+  2/ Calculation method ( see @DynLdRunEx in <src/dynld.c>)
+  ---------------------
+Data = Adress of application data (unsigned long)
+Addr = Adrress of symbol, in case of internal symbol adress of application data (unsigned long)
+value = Value stored at the adress of the relocation (long)
+
+    a) REL32_ABSOLUTE (0x01) : Set (Value+Addr) to the adress of the relocation
+
+    b) REL32_RELATIVE (0x02) : Set (Value+Addr-Data) to the adress of the relocation
+
+
+VIII/ Ressource
+---------------
+
+	See oZone ressource documentation

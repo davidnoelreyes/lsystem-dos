@@ -1,0 +1,57 @@
+                               Font Server 
+                               -----------
+
+           Last modified by: Julien Etelain <julien@pmad.net>, Point Mad
+                                 on
+                          18-07-2004 11:57
+
+           Document version: Work In Progress
+
+(c) Copyright 2003,2004 Point Mad, Lukas Lipka. All rights reserved.
+
+Intorduction
+------------
+The objective of the font server is to provide a simple font loader for applications 
+using the font face name and also provide vectorial font support to allow applications
+to change font size. This server should support most font format such as True Type Font,
+Open Type etc.
+For those purposes the font server should use the Free Type Library version 2.
+
+I/ Basics
+---------
+
+	1) Applications point of view
+This paragraph describes the interactions between a common applications and the font server.
+
+1 - Application request a font face
+2 - Application set font size
+3 - Application draw text
+4 - Application release font size
+
+	2) Font server point of view
+Those paragraph describe the main fonctions of font server.
+
+		a) Statup
+
+Font server simply load all fonts form registry
+Font server should put in cache few font sizes for default fonts.
+
+		b) Font face request
+
+1 - Font server search in its database the font, if found return it
+2 - return default font and set an error statement
+
+		c) Font size request
+
+1 - Font server search the font size in the cache of the font face if found return it and increase the instance
+2 - Font server generate the font size
+3 - Font server store the font size in the cache of the font face
+4 - Font server return the font size
+
+		d) Draw text (this mode should support UTF-16 strings)
+
+
+
+		e) Release requested font size
+
+

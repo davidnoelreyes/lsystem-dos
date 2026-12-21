@@ -1,0 +1,23 @@
+                               STD Storage 
+                               -----------
+
+           Last modified by: Julien Etelain <julien@pmad.net>, Point Mad
+                                 on
+                          03-07-2004 20:00
+
+           Document version: Work In Progress
+
+
+I/ String in a binary file
+--------------------------
+
+  +--------------------+
+  | Len (usigned short)|
+  +--------------------+
+  | Text (char[Len])   |
+  +--------------------+
+
+Len  : Lenght of the string
+Text : Char table whose size is "Len". Note : Non NULL terminated !
+
+-> To load a such string allocate (Len+1) bytes, store Text and add '\0' at the end. (Text[Len]='\0')

@@ -1,0 +1,7 @@
+ChangeLog.txt          Contains a description of every commited change
+COMMON.MAK             is launched from makefile
+file_id.diz            information about this package
+LICENSE.txt            License information
+makefile               Launches common.mak
+makefile.dos	       Makefile for DOS (DJGPP) version
+makefile.unix          Makefile for Linux version

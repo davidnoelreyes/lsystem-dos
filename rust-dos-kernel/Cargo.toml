@@ -1,0 +1,20 @@
+[package]
+name = "rust-dos-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "Nucleo Rust no_std basado en la arquitectura de FreeDOS kernel (FDOS/kernel)"
+license = "GPL-2.0-or-later"
+
+[dependencies]
+ozone_gui = { path = "../gui", package = "ozone-gui" }
+win11-shell = { path = "../win11-shell" }
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.dev]
+panic = "abort"

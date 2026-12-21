@@ -1,0 +1,6 @@
+oZone GUI kernel, libraries and applications are under the GPL license.
+But this license does *not* cover user programs that use oZone kernel, libraries and applications
+by normal system calls (dynamic linked) - this is merely considered normal use
+of the software, and does *not* fall under the heading of "derived work".
+Headers files (prototypes) are under the LGPL license.
+

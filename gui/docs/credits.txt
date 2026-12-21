@@ -1,0 +1,31 @@
+                              CREDITS
+                             ---------
+
+           Last modified by: Lukas Lipka <lukas@pmad.net>
+                                 on
+                          26-03-2003 15:34:49
+
+
+
+Copyright (c) 2003-2004 Lukas Lipka, Point Mad. All rights reserved.
+
+Phoenix is under French copyright law (property code).
+See http://www.pmad.net/copyright.php3 for more information.
+
+Contributors:
+-------------
+
+LUKAS LIPKA <lukas@pmad.net>
+- Started the GUI project - originally called "MyGUI"
+- Wrote the base of the kernel
+
+JULIEN ETELAIN (Point Mad team) <julien@pmad.net>
+- Member of the project since April 2003 and proposed the codename "Phoenix"
+- Created the widget system
+
+
+Libraries:
+----------
+- Parts of the kernel from "The Force GUI" by Michalopoulos aka Bad Sector.
+- libpng
+- Allegro BMP loader By Seymour Shlien

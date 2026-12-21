@@ -1,0 +1,4 @@
+FILE		ISOLATED			Description			
+--------------------------------------------------------------------------------
+MSVC/DJGPP incompatibilty               Error on returning structures
+					Errors using l_ubig

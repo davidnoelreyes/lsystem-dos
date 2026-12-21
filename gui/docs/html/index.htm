@@ -1,0 +1,290 @@
+<html>
+<head>
+<title>Codename Phoenix :: Documentation</title>
+</head>
+
+<body>
+<p>
+	<font face="verdana" size="5"><b>Codename Phoenix Documentation</b></font>
+	<br>
+</p>
+
+<p>
+	<font face="verdana" size="4"><b>Table of contents</b></font><br>
+	<br>
+	<br>
+	<font face="verdana" size="2"><b>I. OVERVIEW</b></font>
+	<font face="verdana" size="1">
+	<ul>
+		<li>1. What is it?
+		<li>2. Requirements
+		<li>3. License
+	</ul>
+	</font>
+
+	<font face="verdana" size="2"><b>II. TECHNOLOGY OVERVIEW</b></font>
+	<font face="verdana" size="1">
+	<ul>
+		<li>1. GFS
+		<li>2. DynLd
+		<li>3. Skinning system
+		<li>4. DMS
+	</ul>
+	</font>
+
+	<font face="verdana" size="2"><b>III. PROGRAMMING MANUAL</b></font>
+	<font face="verdana" size="1">
+	<ul>
+		<li>1. Types
+		<li>2. Debug
+		<li>3. Registry and INI files
+		<li>4. Image functions
+		<li>5. Metric functions
+		<li>6. DMS
+	</ul>
+	</font>
+	<hr>
+</p>
+
+<p>
+
+</p>
+	<font face="verdana" size="4"><b>I. OVERVIEW</b></font><br>
+	<br>
+	<font face="verdana" size="3"><b>I.1 What is it?</b></font><br>
+	<font face="verdana" size="2">
+		<name> is a multiplatform GUI. It is the first GUI to have netowrking and
+		internet support. It uses the newest technologies developed by Lukas Lipka
+		and Point Mad (See Technology Overview) for more information).
+	</font>
+	<br><br>
+
+	<font face="verdana" size="3"><b>I.2 Requirements</b></font><br>
+	<font face="verdana" size="2">
+		Not yet defined.
+	</font>
+	<br><br>
+
+	<font face="verdana" size="3"><b>I.3 License</b></font><br>
+	<font face="verdana" size="2">
+		Not yet defined.
+	</font>
+	<br><br>
+
+	<font face="verdana" size="3"><b>I.3 License</b></font><br>
+	<font face="verdana" size="2">
+		Not yet defined.
+	</font>
+	<br><br>
+
+	<br>
+
+	<font face="verdana" size="4"><b>II. TECHNOLOGY OVERVIEW</b></font><br>
+	<br>
+
+	<font face="verdana" size="3"><b>II.1 GFS</b></font><br>
+	<font face="verdana" size="2">
+		The GFS (GUI FileSystem) is a new type of a filesystem developed by Lukas Lipka,
+		which should be a standard for use in GUI's. By using this filesystem you insure
+		multiplatform support for the GUI itself and the applications developed for it,
+		thus enabling it to work on diffrent platforms (DOS, Windows, Linux).
+		For more information and specifications visit Lukas Lipka's website.
+	</font>
+	<br><br>
+
+	<font face="verdana" size="3"><b>II.2 DynLd</b></font><br>
+	<font face="verdana" size="2">
+		JULIEN PLEASE FINISH THIS SECTION
+	</font>
+	<br><br>
+
+	<font face="verdana" size="3"><b>II.3 Skinning system</b></font><br>
+	<font face="verdana" size="2">
+		The first dynamic loading skinning system made especially for UI applications.
+		This skinning system allows you to dynamically load skin items for widgets.
+		What is so unique about it? When developing an application which implements
+		this skinning system, adding widgets and their skin support is very simple.
+		If you write a widget for eg. a window widget, you will need skin items such as
+		window face, window title which can be in two states (active, passive).
+		When using this skinning system, all you do is add the names of the new skin
+		items into your dynamically linked application or library and implement them into
+		the skin file. No recompilation to the kernel or the hosting application which
+		contains the skinning system is needed.
+		For more information and specifications visit Lukas Lipka's website.
+	</font>
+	<br><br>
+	
+	<font face="verdana" size="3"><b>II.4 DMS</b></font><br>
+	<font face="verdana" size="2">
+		» <a href="dms.htm#tech">DMS / I. DMS Technology Overview</a>
+	</font>
+	<br><br>
+	
+	<br>
+
+	<font face="verdana" size="4"><b>III. PROGRAMMING MANUAL</b></font><br>
+	<br>
+
+	<font face="verdana" size="3"><b>III.1 Types</b></font><br>
+	<font face="verdana" size="2">
+		When developing applications, its recommended to use these types instead
+		of the basics (int, char*) for further compatibility.<br>
+		<br>
+		<b>
+		long            l_long;<br>
+		int             l_int;<br>
+		bool            l_bool;<br>
+		short           l_short;<br>
+		char            l_char;<br>
+		byte            l_byte<br>
+		unsigend char   l_uchar;<br>
+		unsigned int    l_uint;<br>
+		word            l_word;<br>
+		unsigned long   l_ulong;<br>
+		dword           l_dword<br>
+		char*           l_text;<br>
+		BITMAP*         p_bitmap;<br>
+		</b>
+		<br>
+		By using these types you insure futre compatibility of your written applications.
+	</font>
+	<br><br>
+
+	<font face="verdana" size="3"><b>III.2 Debug</b></font><br>
+	<font face="verdana" size="2">
+		Debug is the file <name> debugs to. Normally its called kernel.txt.<br>
+		You have a set of specific functions for use with it.<br>
+		<br>
+		<b>void DebugMessage( char* format, ... );</b><br>
+		<b>NAME:</b>		DebugMessage<br>
+		<b>TYPE:</b>		void<br>
+		<b>PARAMETERS:</b>	(the string to print, ...);<br>
+		<b>DESCRIPTION:</b>	Writes to debug using the "Message:" statement.<br>
+		<b>EXAMPLE:</b>	DebugMessage("Could not open file - %s", filename);<br>
+		<b>OUTPUT:</b>		In debug - Message: Could not open file - hello.txt<br>
+		<b>RETURN:</b>		NONE<br>
+		<br>
+		<b>void DebugWarning( char* format, ... );</b><br>
+		<b>NAME:</b>		DebugWarning<br>
+		<b>TYPE:</b>		void<br>
+		<b>PARAMETERS:</b>	(the string to print, ...);<br>
+		<b>DESCRIPTION:</b>	Writes to debug using the "Warning:" statement.<br>
+		<b>EXAMPLE:</b>	DebugWarning("Could not open file - %s", filename);<br>
+		<b>OUTPUT:</b>		In debug - Warning: Could not open file - hello.txt<br>
+		<b>RETURN:</b>		NONE<br>
+		<br>
+		<b>void DebugError( char* format, ... );</b><br>
+		<b>NAME:</b>		DebugError<br>
+		<b>TYPE:</b>		void<br>
+		<b>PARAMETERS:</b>	(the string to print, ...);<br>
+		<b>DESCRIPTION:</b>	Writes to debug using the "ERROR:" statement.<br>
+		<b>EXAMPLE:</b>	DebugError("Could not open file - %s", filename);<br>
+		<b>OUTPUT:</b>		In debug - ERROR: Could not open file - hello.txt<br>
+		<b>RETURN:</b>		NONE<br>
+		<br>
+		<b>void DebugFatal( char* format, ... );</b><br>
+		<b>NAME:</b>		DebugFatal<br>
+		<b>TYPE:</b>		void<br>
+		<b>PARAMETERS:</b>	(the string to print, ...);<br>
+		<b>DESCRIPTION:</b>	Writes to debug using the "FATAL ERROR:" statement.<br>
+		<b>NOTE:</b>		By calling this function the main engine is aborted, thus ending program execution.<br>
+		<b>EXAMPLE:</b>	DebugFatal("Could not open file - %s", filename);<br>
+		<b>OUTPUT:</b>		In debug - FATAL ERROR: Could not open file - hello.txt<br>
+		<b>RETURN:</b>		NONE<br>
+		<br>
+	</font>
+	<br><br>
+
+	<font face="verdana" size="3"><b>III.3 Registry and INI files</b></font><br>
+	<font face="verdana" size="2">
+		The registry is the file called xsystem.reg in SYSTEM/REGS directory.<br>
+		It is used for storing information such as screen metrcis, user information, different settings.<br>
+		It has the same file format as INI files. The basic INI file structure is as follows:<br>
+		<br>
+		[SCREEN]<br>
+		width=640<br>
+		height=480<br>
+		depth=32<br>
+		<br>
+		[USER]<br>
+		name="James Hacker"<br>
+		<br>
+		<b>l_char *RegistryGetKey ( l_text path, l_text key );</b><br>
+		<b>NAME:</b>		RegistryGetKey<br>
+		<b>TYPE:</b>		l_text<br>
+		<b>PARAMETERS:</b>	(the tag name, the key name);<br>
+		<b>DESCRIPTION:</b>	Reads the text value from the specified key which is in the the specified section.<br>
+		<b>EXAMPLE:</b>	l_text name = RegistryGetKey("USER", "name");<br>
+		<b>OUTPUT:</b>		name now conatins the text - James Hacker<br>
+		<b>RETURN:</b>		Pointer to the string<br>
+		<br>
+		<b>l_int RegistryGetInteger ( l_text path, l_text key );</b><br>
+		<b>NAME:</b>		RegistryGetInteger<br>
+		<b>TYPE:</b>		l_int<br>
+		<b>PARAMETERS:</b>	(the tag name, the key name);<br>
+		<b>DESCRIPTION:</b>	Reads the numeric value from the specified key which is in the specified section.<br>
+		<b>EXAMPLE:</b>	l_int val = RegistryGetInteger("SCREEN", "width");<br>
+		<b>OUTPUT:</b>		val now conatins the number - 640<br>
+		<b>RETURN:</b>		The numeric value<br>
+		<br>
+		<b>l_color  RegistryGetColor(l_char *name);</b><br>
+		<b>NAME:</b>		RegistryGetColor<br>
+		<b>TYPE:</b>		l_color<br>
+		<b>PARAMETERS:</b>	(the color name);<br>
+		<b>NOTE:</b>		The color is already calculated using the Allegro makecol();<br>
+		<b>DESCRIPTION:</b>	Gets the specified color from the registry.<br>
+		<b>EXAMPLE:</b>	l_color color = RegistryGetInteger("desktop_face");<br>
+		<b>OUTPUT:</b>		color now conatins the color - 152984<br>
+		<b>RETURN:</b>		The color<br>
+		<br>
+		<b>void INIGetText(l_text szFileName, l_text szSection, l_text szItem, l_text szValue, l_text szDefault);</b><br>
+		<b>NAME:</b>		INIGetText<br>
+		<b>TYPE:</b>		void<br>
+		<b>PARAMETERS:</b>	(filename, section, key, where to store the string, default string);<br>
+		<b>DESCRIPTION:</b>	Reads a string from the specified key which is in the specified section.<br>
+		<b>EXAMPLE:</b>	l_text newname;	INIGetText("file.ini", "user", "name", newname, "NO NAME");<br>
+		<b>OUTPUT:</b>		newname now conatins the string - James hacker<br>
+		<b>RETURN:</b>		NONE<br>
+		<b>NOTE:</b>		If you would rather have the value returned use INIGetNew();<br>
+		<br>
+		<b>l_text INIGetNew(l_text szFileName, l_text szSection, l_text szItem, l_text szDefault);</b><br>
+		<b>NAME:</b>		INIGetNew<br>
+		<b>TYPE:</b>		l_text<br>
+		<b>PARAMETERS:</b>	(filename, section, key, default string);<br>
+		<b>DESCRIPTION:</b>	Reads a string from the specified key which is in the specified section.<br>
+		<b>EXAMPLE:</b>	l_text newname = GSINIGetNew("file.ini", "user", "name", "NO NAME");<br>
+		<b>OUTPUT:</b>		newname now conatins the string - James Hacker<br>
+		<b>RETURN:</b>		pointer to the string<br>
+		<br>
+		<b>l_int INIGetInteger(l_text szFileName, l_text szSection, l_text szItem, l_int iDefault);</b><br>
+		<b>NAME:</b>		INIGetInteger<br>
+		<b>TYPE:</b>		l_int<br>
+		<b>PARAMETERS:</b>	(filename, section, key, default value);<br>
+		<b>DESCRIPTION:</b>	Gets a numeric value from the specified key which is in the specified section.<br>
+		<b>EXAMPLE:</b>	l_int newval = GSINIGetInteger("file.ini", "screen", "width", 640);<br>
+		<b>OUTPUT:</b>		newval now conatins the value - 640<br>
+		<b>RETURN:</b>		the new value<br>
+		<br>
+		<b>l_color INIGetColor(l_text szFileName, l_text szSection, l_text szItem, l_color colDefault);</b><br>
+		<b>NAME:</b>		INIGetColor<br>
+		<b>TYPE:</b>		l_color<br>
+		<b>PARAMETERS:</b>	(filename, section, key, default color);<br>
+		<b>NOTE:</b>		The color is already calculated using the Allegro makecol();<br>
+		<b>DESCRIPTION:</b>	Gets the specified color from the INI file.<br>
+		<b>EXAMPLE:</b>	l_color color = INIGetColor("file.ini","desktop","face",makecol(0,0,0));<br>
+		<b>OUTPUT:</b>		color now conatins the color - 152984<br>
+		<b>RETURN:</b>		The color<br>
+	</font>
+	<br><br>
+	<font face="verdana" size="3"><b>III.6 DMS</b></font><br>
+	<font face="verdana" size="2">
+		» <a href="dms.htm#prog">DMS / II. DMS Programming Manual</a>
+	</font>
+	<br><br>
+<p>
+	<hr>
+	<font face="verdana" size="1">(c) Copyright 2003,2004 Point Mad, Lukas Lipka. All rights reserved.</font>
+</p>
+</body>
+
+</html>

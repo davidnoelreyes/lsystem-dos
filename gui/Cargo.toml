@@ -1,0 +1,24 @@
+[package]
+name = "ozone-gui"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ozone_gui"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.dev]
+panic = "abort"
+
+[features]
+default = ["std"]
+std = []

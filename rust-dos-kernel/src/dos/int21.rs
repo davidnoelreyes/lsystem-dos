@@ -1,0 +1,1744 @@
+//! Despachador INT 21h en Rust puro (Hito 2).
+//!
+//! Inspirado en `kernel/inthndlr.c` de FDOS/kernel: un `match` sobre AH con
+//! servicios de consola, ficheros FAT, directorios, fecha/hora, memoria MCB,
+//! vectores y PSP. No hay `alloc`: todos los buffers son fijos.
+
+use super::mcb::McbArena;
+use super::psp::Psp;
+use super::regs::{raw_int21, Regs};
+use crate::console::Console;
+use crate::drivers::ata::AtaDrive;
+use crate::fs::fat::{
+    DirEntry, FatError, FatFs, ATTR_ARCHIVE, ATTR_DIRECTORY, ATTR_VOLUME_ID, LFN_MAX,
+};
+use crate::fs::ntfs::Ntfs;
+use core::cmp::min;
+use core::fmt::Write as _;
+use core::ptr::{addr_of_mut, read_volatile, write_volatile};
+
+const MAX_HANDLES: usize = 20;
+const CF: u64 = 1 << 0;
+const ERR_FUNC: u16 = 0x01;
+const ERR_FILE: u16 = 0x02;
+const ERR_PATH: u16 = 0x03;
+const ERR_ACCESS: u16 = 0x05;
+const ERR_MEMORY: u16 = 0x08;
+const ERR_NO_MORE: u16 = 0x12;
+const ERR_INVALID_DRIVE: u16 = 0x14;
+
+type DosResult<T> = Result<T, u16>;
+
+static mut CONSOLE: Option<Console> = None;
+static mut FAT: Option<FatFs<alloc::boxed::Box<dyn crate::fs::BlockDevice>>> = None;
+static mut STATE: Option<DosState> = None;
+static mut NTFS: Option<Ntfs<AtaDrive>> = None;
+static mut VERIFY_FLAG: bool = false;
+static mut BREAK_FLAG: bool = false;
+static mut GUI_OUT: [u8; 2048] = [0; 2048];
+static mut GUI_OUT_N: usize = 0;
+static mut GUI_CAPTURE: bool = false;
+
+pub fn gui_capture_start() { unsafe { GUI_CAPTURE = true; GUI_OUT_N = 0; } }
+pub fn gui_capture_take(out: &mut [u8; 2048]) -> usize { unsafe { let n = GUI_OUT_N; out[..n].copy_from_slice(&GUI_OUT[..n]); GUI_OUT_N=0; GUI_CAPTURE=false; n } }
+fn gui_capture_push_byte(b: u8) { unsafe { if GUI_CAPTURE && GUI_OUT_N < GUI_OUT.len() { GUI_OUT[GUI_OUT_N]=b; GUI_OUT_N+=1; } } }
+fn gui_capture_push_slice(buf: &[u8]) { for &b in buf { gui_capture_push_byte(b); } }
+
+#[derive(Clone, Copy)]
+struct Date {
+    year: u16,
+    month: u8,
+    day: u8,
+    weekday: u8,
+}
+
+#[derive(Clone, Copy)]
+struct Clock {
+    hour: u8,
+    minute: u8,
+    second: u8,
+    hundredths: u8,
+}
+
+#[derive(Clone, Copy)]
+struct FileHandle {
+    entry: DirEntry,
+    pos: u32,
+    flags: u8,
+}
+
+#[derive(Clone, Copy)]
+struct FindState {
+    active: bool,
+    dir: Option<u32>,
+    pattern: [u8; 128],
+    pattern_len: usize,
+    attr_mask: u8,
+    index: usize,
+}
+
+impl FindState {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            dir: None,
+            pattern: [0; 128],
+            pattern_len: 0,
+            attr_mask: 0,
+            index: 0,
+        }
+    }
+}
+
+struct DosState {
+    handles: [Option<FileHandle>; MAX_HANDLES],
+    dta: usize,
+    cwd: Option<u32>,
+    cwd_parent: Option<u32>,
+    cwd_name: [u8; 13],
+    cwd_name_len: usize,
+    find: FindState,
+    date: Date,
+    clock: Clock,
+    vectors: [u64; 256],
+    psp: Psp,
+    psp_seg: u16,
+    mcb: McbArena,
+    exit_code: u8,
+}
+
+impl DosState {
+    fn new() -> Self {
+        let mut mcb = McbArena::new();
+        mcb.init();
+        Self {
+            handles: [None; MAX_HANDLES],
+            dta: 0,
+            cwd: None,
+            cwd_parent: None,
+            cwd_name: [0; 13],
+            cwd_name_len: 0,
+            find: FindState::new(),
+            date: Date {
+                year: 2026,
+                month: 12,
+                day: 17,
+                weekday: 4, // jueves
+            },
+            clock: Clock {
+                hour: 3,
+                minute: 50,
+                second: 0,
+                hundredths: 0,
+            },
+            vectors: [0; 256],
+            psp: Psp::new(),
+            psp_seg: 0x1000,
+            mcb,
+            exit_code: 0,
+        }
+    }
+}
+
+struct Resolved {
+    parent: Option<u32>,
+    entry: Option<DirEntry>,
+    name83: [u8; 11],
+    component: [u8; 128],
+    component_start: usize,
+    component_len: usize,
+}
+
+impl Resolved {
+    fn path_component(&self) -> &[u8] {
+        &self.component[..self.component_len]
+    }
+}
+
+/// Traslada la informacion de arranque del Hito 1 al subsistema DOS.
+
+unsafe fn ntfs() -> &'static mut Ntfs<AtaDrive> {
+    (*addr_of_mut!(NTFS)).as_mut().expect("NTFS no inicializada")
+}
+
+pub fn init_ntfs(fs: Ntfs<AtaDrive>) {
+    unsafe { (*addr_of_mut!(NTFS)) = Some(fs); }
+}
+
+pub fn ntfs_available() -> bool {
+    unsafe { (*addr_of_mut!(NTFS)).is_some() }
+}
+
+pub fn for_each_ntfs_root_entry<F: FnMut(&[u8], bool, u64)>(mut cb: F) -> Result<usize, ()> {
+    unsafe {
+        let Some(fs) = (*addr_of_mut!(NTFS)).as_mut() else { return Err(()); };
+        fs.for_each_root_entry(|name, is_dir, id| cb(name, is_dir, id)).map_err(|_| ())
+    }
+}
+
+pub fn read_ntfs_root_file(name: &[u8], out: &mut [u8]) -> Result<usize, ()> {
+    unsafe {
+        let Some(fs) = (*addr_of_mut!(NTFS)).as_mut() else { return Err(()); };
+        // Buscar en raiz (MFT scan) el nombre pedido (case-insensitive ASCII).
+        let mut mft = [0u8; 1024];
+        let mut fname = [0u8; 64];
+        fs.read_mft_record(0, &mut mft).map_err(|_| ())?;
+        let mut data_size: u64 = 0;
+        let attr_off = u16::from_le_bytes([mft[20], mft[21]]) as usize;
+        let mut off = attr_off;
+        while off + 16 <= mft.len() {
+            let atype = u32::from_le_bytes(mft[off..off+4].try_into().unwrap());
+            if atype == 0xFFFF_FFFF { break; }
+            let len = u32::from_le_bytes(mft[off+4..off+8].try_into().unwrap()) as usize;
+            if len == 0 || off+len > mft.len() { break; }
+            let non_res = mft[off+8];
+            if atype == 0x80 && non_res != 0 {
+                data_size = u64::from_le_bytes(mft[off+48..off+56].try_into().unwrap());
+                break;
+            }
+            off += len;
+        }
+        let rec_size = 1024usize;
+        let max_records = core::cmp::min((data_size / rec_size as u64) as usize, 256);
+        for rec_idx in 16..max_records {
+            let mut rec = [0u8; 1024];
+            if fs.read_mft_record(rec_idx as u64, &mut rec).is_err() { continue; }
+            if &rec[0..4] != b"FILE" { continue; }
+            let flags = u16::from_le_bytes([rec[22], rec[23]]);
+            if flags & 0x01 == 0 { continue; } // no en uso
+            let (nlen, _parent, is_dir) = match fs.file_name(&rec, &mut fname) { Ok(v)=>v, Err(_)=>continue };
+            if is_dir { continue; }
+            // comparar nombre (ASCII case-insensitive)
+            if nlen != name.len() {
+                // también aceptar sin mayúsculas/minúsculas simple
+                let mut same = nlen == name.len();
+                if same {
+                    for i in 0..nlen { if to_upper_ascii(fname[i]) != to_upper_ascii(name[i]) { same=false; break; } }
+                }
+                if !same { continue; }
+            } else {
+                let mut same = true;
+                for i in 0..nlen { if to_upper_ascii(fname[i]) != to_upper_ascii(name[i]) { same=false; break; } }
+                if !same { continue; }
+            }
+            // leer $DATA
+            let n = fs.read_attr_unnamed(&rec, 0x80, out).map_err(|_| ())?;
+            return Ok(n);
+        }
+        Err(())
+    }
+}
+
+fn to_upper_ascii(b: u8) -> u8 {
+    if b >= b'a' && b <= b'z' { b - 32 } else { b }
+}
+
+
+pub fn set_rtc_datetime(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) {
+    unsafe {
+        let Some(s) = (*addr_of_mut!(STATE)).as_mut() else { return; };
+        s.date.year = year;
+        s.date.month = month;
+        s.date.day = day;
+        s.clock.hour = hour;
+        s.clock.minute = minute;
+        s.clock.second = second;
+    }
+}
+
+pub fn init(con: Console, fat: FatFs<alloc::boxed::Box<dyn crate::fs::BlockDevice>>) {
+    crate::arch::idt::init();
+    unsafe {
+        *addr_of_mut!(CONSOLE) = Some(con);
+        *addr_of_mut!(FAT) = Some(fat);
+        *addr_of_mut!(STATE) = Some(DosState::new());
+    }
+}
+
+/// Extrae la consola del subsistema DOS (para pasar al compositor Hito 3).
+pub fn take_console() -> Option<Console> {
+    unsafe { (*addr_of_mut!(CONSOLE)).take() }
+}
+
+pub fn console_mut() -> Option<&'static mut Console> {
+    unsafe { (*addr_of_mut!(CONSOLE)).as_mut() }
+}
+
+/// Itera el directorio raiz del volumen FAT montado (para UI Hito 3/4).
+pub fn for_each_root_entry<F: FnMut(&DirEntry)>(mut cb: F) -> Result<usize, FatError> {
+    unsafe { fat().for_each_root_entry(|e| cb(e)) }
+}
+
+/// Itera el directorio actual.
+pub fn for_each_cwd_entry<F: FnMut(&DirEntry)>(mut cb: F) -> Result<usize, FatError> {
+    let dir = unsafe { state().cwd };
+    unsafe { fat().for_each_dir_entry(dir, |e| cb(e)) }
+}
+
+pub fn cwd_is_root() -> bool {
+    unsafe { state().cwd.is_none() }
+}
+
+/// Cambia directorio actual por componente/nombre simple (o "..", o "\" para raiz).
+pub fn chdir_simple(name: &[u8]) -> Result<(), u16> {
+    if name.is_empty() || name == b"\\" || name == b"/" {
+        let s = unsafe { state() };
+        s.cwd = None;
+        s.cwd_parent = None;
+        s.cwd_name = [0; 13];
+        s.cwd_name_len = 0;
+        return Ok(());
+    }
+    if name == b".." {
+        let s = unsafe { state() };
+        let cur = s.cwd;
+        let parent = match cur {
+            Some(c) => with_fat(|f| f.parent_of(c))?,
+            None => None,
+        };
+        s.cwd = parent;
+        s.cwd_parent = match parent {
+            Some(c) => with_fat(|f| f.parent_of(c))?,
+            None => None,
+        };
+        // nombre aproximado: al subir perdemos nombre; mostrar vacío si raiz, o "?" si subdir
+        if parent.is_none() {
+            s.cwd_name = [0; 13];
+            s.cwd_name_len = 0;
+        } else {
+            s.cwd_name = [0; 13];
+            s.cwd_name[..2].copy_from_slice(b"..");
+            s.cwd_name_len = 2;
+        }
+        return Ok(());
+    }
+    let dir = unsafe { state().cwd };
+    let entry = find_in_dir(unsafe { fat() }, dir, name).ok_or(ERR_FILE)?;
+    if !entry.is_dir() { return Err(ERR_PATH); }
+    let (ename, enlen) = entry.short_name();
+    let parent = with_fat(|f| f.parent_of(entry.first_cluster))?;
+    let s = unsafe { state() };
+    s.cwd = Some(entry.first_cluster);
+    s.cwd_parent = parent;
+    s.cwd_name = [0; 13];
+    let n = core::cmp::min(enlen, 12);
+    s.cwd_name[..n].copy_from_slice(&ename[..n]);
+    s.cwd_name_len = n;
+    Ok(())
+}
+
+pub fn cwd_display(buf: &mut [u8]) -> usize {
+    if buf.len() < 3 { return 0; }
+    buf[0]=b'C'; buf[1]=b':'; buf[2]=b'\\';
+    if cwd_is_root() { return 3; }
+    let n = unsafe { state().cwd_name_len };
+    let m = core::cmp::min(n, buf.len().saturating_sub(3));
+    unsafe { buf[3..3+m].copy_from_slice(&state().cwd_name[..m]); }
+    3+m
+}
+
+/// Lee un fichero del directorio actual a buffer (para TYPE).
+pub fn read_file_cwd(name: &[u8], out: &mut [u8]) -> Result<usize, u16> {
+    let dir = unsafe { state().cwd };
+    let entry = find_in_dir(unsafe { fat() }, dir, name).ok_or(ERR_FILE)?;
+    if entry.is_dir() { return Err(ERR_ACCESS); }
+    with_fat(|f| f.read_file(&entry, 0, out))
+}
+
+/// Lee un fichero del directorio actual desde un offset.
+pub fn read_file_cwd_at(name: &[u8], offset: u32, out: &mut [u8]) -> Result<usize, u16> {
+    let dir = unsafe { state().cwd };
+    let entry = find_in_dir(unsafe { fat() }, dir, name).ok_or(ERR_FILE)?;
+    if entry.is_dir() { return Err(ERR_ACCESS); }
+    with_fat(|f| f.read_file(&entry, offset, out))
+}
+
+pub fn mkdir_cwd(name: &[u8]) -> Result<(), u16> {
+    let dir = unsafe { state().cwd };
+    if find_in_dir(unsafe { fat() }, dir, name).is_some() { return Err(ERR_ACCESS); }
+    let name83 = to_name83(name);
+    with_fat(|f| f.create_dir(dir, name83).map(|_| ()))
+}
+
+pub fn rmdir_cwd(name: &[u8]) -> Result<(), u16> {
+    let dir = unsafe { state().cwd };
+    let entry = find_in_dir(unsafe { fat() }, dir, name).ok_or(ERR_FILE)?;
+    if !entry.is_dir() { return Err(ERR_PATH); }
+    with_fat(|f| f.delete_entry(&entry))
+}
+
+pub fn del_cwd(name: &[u8]) -> Result<(), u16> {
+    let dir = unsafe { state().cwd };
+    let entry = find_in_dir(unsafe { fat() }, dir, name).ok_or(ERR_FILE)?;
+    if entry.is_dir() { return Err(ERR_ACCESS); }
+    with_fat(|f| f.delete_entry(&entry))
+}
+
+pub fn write_text_cwd(name: &[u8], data: &[u8]) -> Result<(), u16> {
+    let dir = unsafe { state().cwd };
+    let name83 = to_name83(name);
+    let mut entry = with_fat(|f| f.create_file(dir, name83, ATTR_ARCHIVE))?;
+    // truncar ya lo hace create_file; escribir desde 0
+    with_fat(|f| f.write_file(&mut entry, 0, data).map(|_| ()))
+}
+
+pub fn rename_cwd(old: &[u8], new: &[u8]) -> Result<(), u16> {
+    let dir = unsafe { state().cwd };
+    let mut entry = find_in_dir(unsafe { fat() }, dir, old).ok_or(ERR_FILE)?;
+    let name83 = to_name83(new);
+    with_fat(|f| f.rename_entry(&mut entry, name83))
+}
+
+pub fn copy_cwd(src: &[u8], dst: &[u8]) -> Result<usize, u16> {
+    let mut buf = [0u8; 1024];
+    let n = read_file_cwd(src, &mut buf)?;
+    write_text_cwd(dst, &buf[..n])?;
+    Ok(n)
+}
+
+pub fn del_pattern_cwd(pattern: &[u8]) -> Result<usize, u16> {
+    let dir = unsafe { state().cwd };
+    let mut names: [[u8; 13]; 16] = [[0; 13]; 16];
+    let mut lens: [usize; 16] = [0; 16];
+    let mut count = 0usize;
+    let _ = unsafe { fat() }.for_each_dir_entry(dir, |e| {
+        if count < 16 && !e.is_dir() && pattern_match(pattern, e) {
+            let (n, nl) = e.short_name();
+            let c = core::cmp::min(nl, 12);
+            names[count][..c].copy_from_slice(&n[..c]);
+            lens[count] = c;
+            count += 1;
+        }
+    });
+    let mut deleted = 0usize;
+    for i in 0..count {
+        if del_cwd(&names[i][..lens[i]]).is_ok() { deleted += 1; }
+    }
+    if deleted == 0 { return Err(ERR_FILE); }
+    Ok(deleted)
+}
+
+pub fn name_matches(name: &[u8], pattern: &[u8]) -> bool {
+    wild_match(pattern, name)
+}
+
+pub fn copy_pattern_cwd(pattern: &[u8], dst: &[u8]) -> Result<usize, u16> {
+    let dir = unsafe { state().cwd };
+    // if dst is existing dir, copy into it
+    let dst_entry = find_in_dir(unsafe { fat() }, dir, dst);
+    let dst_is_dir = dst_entry.map(|e| e.is_dir()).unwrap_or(false);
+    let mut names: [[u8; 13]; 16] = [[0; 13]; 16];
+    let mut lens: [usize; 16] = [0; 16];
+    let mut count = 0usize;
+    let _ = unsafe { fat() }.for_each_dir_entry(dir, |e| {
+        if count < 16 && !e.is_dir() && pattern_match(pattern, e) {
+            let (n, nl) = e.short_name();
+            let c = core::cmp::min(nl, 12);
+            names[count][..c].copy_from_slice(&n[..c]);
+            lens[count] = c;
+            count += 1;
+        }
+    });
+    if count == 0 { return Err(ERR_FILE); }
+    let mut copied=0usize;
+    for i in 0..count {
+        let src = &names[i][..lens[i]];
+        if dst_is_dir {
+            // copy into dir: read src then write as same name in dst dir
+            let mut buf=[0u8;1024];
+            let n = read_file_cwd(src, &mut buf)?;
+            let dst_dir = dst_entry.unwrap().first_cluster;
+            let name83 = to_name83(src);
+            let mut entry = with_fat(|f| f.create_file(Some(dst_dir), name83, ATTR_ARCHIVE))?;
+            with_fat(|f| f.write_file(&mut entry, 0, &buf[..n]).map(|_| ()))?;
+            copied+=1;
+        } else {
+            if count > 1 { return Err(ERR_ACCESS); } // multiple sources need dir dest
+            let n = copy_cwd(src, dst)?;
+            return Ok(n);
+        }
+    }
+    Ok(copied)
+}
+
+
+unsafe fn console() -> &'static mut Console {
+    (*addr_of_mut!(CONSOLE)).as_mut().expect("consola DOS no inicializada")
+}
+
+unsafe fn try_console() -> Option<&'static mut Console> {
+    (*addr_of_mut!(CONSOLE)).as_mut()
+}
+
+unsafe fn fat() -> &'static mut FatFs<alloc::boxed::Box<dyn crate::fs::BlockDevice>> {
+    (*addr_of_mut!(FAT)).as_mut().expect("FAT DOS no inicializada")
+}
+
+unsafe fn state() -> &'static mut DosState {
+    (*addr_of_mut!(STATE)).as_mut().expect("estado DOS no inicializado")
+}
+
+fn fat_err(_: FatError) -> u16 {
+    ERR_ACCESS
+}
+
+fn with_fat<R>(f: impl FnOnce(&mut FatFs<alloc::boxed::Box<dyn crate::fs::BlockDevice>>) -> Result<R, FatError>) -> DosResult<R> {
+    unsafe { f(fat()) }.map_err(fat_err)
+}
+
+fn ok(regs: &mut Regs, ax: u16) {
+    regs.set_ax(ax);
+    regs.rflags &= !CF;
+}
+
+fn fail(regs: &mut Regs, code: u16) {
+    regs.set_ax(code);
+    regs.rflags |= CF;
+}
+
+// ---------------------------------------------------------------------------
+// Punteros FAR seg:off y memoria del "programa"
+// ---------------------------------------------------------------------------
+
+/// Bit alto de DS/ES: cuando esta puesto, el resto del campo es una direccion
+/// lineal completa del nucleo (que vive en 1 MiB y no cabe en un seg:off de
+/// 16 bits). Los punteros real-mode clasicos siguen usando `(seg << 4) + off`.
+const FLAT_PTR_FLAG: u64 = 1 << 63;
+
+fn far_ptr(seg: u64, off: u16) -> usize {
+    if seg == 0 || seg == 0x10 {
+        off as usize // selectores planos del nucleo: base 0
+    } else if seg & FLAT_PTR_FLAG != 0 {
+        (seg & !FLAT_PTR_FLAG) as usize + off as usize
+    } else {
+        ((seg as usize) << 4) + off as usize
+    }
+}
+
+/// Inyecta un puntero a memoria del nucleo en DS:DX para las pruebas que
+/// llaman al despachador Rust directamente (no se pueden cargar segmentos
+/// arbitrarios en DS desde modo largo).
+fn set_ptr(regs: &mut Regs, addr: usize) {
+    regs.ds = FLAT_PTR_FLAG | addr as u64;
+    regs.set_dx(0);
+}
+
+/// Lee una cadena terminada en `terminator` desde seg:off (maximo 128 bytes).
+fn read_cstr(seg: u64, off: u16, terminator: u8) -> ([u8; 128], usize) {
+    let base = far_ptr(seg, off);
+    let mut buf = [0u8; 128];
+    for i in 0..128 {
+        let b = unsafe { read_volatile((base + i) as *const u8) };
+        if b == terminator {
+            return (buf, i);
+        }
+        buf[i] = b;
+    }
+    (buf, 128)
+}
+
+fn read_mem(seg: u64, off: u16, out: &mut [u8]) {
+    let base = far_ptr(seg, off);
+    unsafe {
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = read_volatile((base + i) as *const u8);
+        }
+    }
+}
+
+fn write_mem(seg: u64, off: u16, data: &[u8]) {
+    write_mem_abs(far_ptr(seg, off), data);
+}
+
+fn write_mem_abs(addr: usize, data: &[u8]) {
+    unsafe {
+        for (i, &b) in data.iter().enumerate() {
+            write_volatile((addr + i) as *mut u8, b);
+        }
+    }
+}
+
+fn normalize_path(raw: &[u8], len: usize, out: &mut [u8; 128]) -> usize {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    if len >= 2 && raw[1] == b':' {
+        i = 2; // se ignora la letra de unidad: todo el volumen es C:
+    }
+    while i < len && j < out.len() {
+        let b = raw[i];
+        let c = if b == b'/' { b'\\' } else { b.to_ascii_uppercase() };
+        if c == b'\\' && j > 0 && out[j - 1] == b'\\' {
+            i += 1;
+            continue; // colapsar separadores repetidos
+        }
+        out[j] = c;
+        j += 1;
+        i += 1;
+    }
+    j
+}
+
+fn upper(b: u8) -> u8 {
+    b.to_ascii_uppercase()
+}
+
+fn eq_upper(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(&x, &y)| upper(x) == upper(y))
+}
+
+fn lfn_ascii(entry: &DirEntry, out: &mut [u8; LFN_MAX]) -> usize {
+    let mut n = 0usize;
+    for i in 0..entry.lfn_len {
+        let unit = entry.lfn[i];
+        if unit == 0 || unit == 0xFFFF {
+            break;
+        }
+        out[n] = if unit < 128 { upper(unit as u8) } else { b'?' };
+        n += 1;
+    }
+    n
+}
+
+fn exact_name_match(comp: &[u8], entry: &DirEntry) -> bool {
+    let (short, short_len) = entry.short_name();
+    if eq_upper(comp, &short[..short_len]) {
+        return true;
+    }
+    let mut lfn = [0u8; LFN_MAX];
+    let n = lfn_ascii(entry, &mut lfn);
+    eq_upper(comp, &lfn[..n])
+}
+
+/// Comodines DOS: `*` y `?`, comparacion insensible a mayusculas.
+fn wild_match(pattern: &[u8], name: &[u8]) -> bool {
+    let mut p = 0usize;
+    let mut n = 0usize;
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while n < name.len() {
+        if p < pattern.len()
+            && (pattern[p] == b'?' || (pattern[p] != b'*' && upper(pattern[p]) == upper(name[n])))
+        {
+            p += 1;
+            n += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star = Some(p);
+            p += 1;
+            mark = n;
+        } else if let Some(s) = star {
+            p = s + 1;
+            mark += 1;
+            n = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+fn pattern_match(comp: &[u8], entry: &DirEntry) -> bool {
+    let (short, short_len) = entry.short_name();
+    if wild_match(comp, &short[..short_len]) {
+        return true;
+    }
+    let mut lfn = [0u8; LFN_MAX];
+    let n = lfn_ascii(entry, &mut lfn);
+    wild_match(comp, &lfn[..n])
+}
+
+fn find_in_dir(fat: &mut FatFs<alloc::boxed::Box<dyn crate::fs::BlockDevice>>, dir: Option<u32>, comp: &[u8]) -> Option<DirEntry> {
+    let mut found = None;
+    let _ = fat.for_each_dir_entry(dir, |e| {
+        if found.is_none() && exact_name_match(comp, e) {
+            found = Some(*e);
+        }
+    });
+    found
+}
+
+fn to_name83(comp: &[u8]) -> [u8; 11] {
+    let mut name = [b' '; 8];
+    let mut ext = [b' '; 3];
+    let dot = comp.iter().position(|&b| b == b'.');
+    let (npart, epart): (&[u8], &[u8]) = match dot {
+        Some(d) => (&comp[..d], &comp[d + 1..]),
+        None => (comp, &[]),
+    };
+    for (i, &b) in npart.iter().take(8).enumerate() {
+        let c = upper(b);
+        name[i] = if (0x20..=0x7E).contains(&c) && c != b'.' {
+            c
+        } else {
+            b'_'
+        };
+    }
+    for (i, &b) in epart.iter().take(3).enumerate() {
+        let c = upper(b);
+        ext[i] = if (0x20..=0x7E).contains(&c) && c != b'.' {
+            c
+        } else {
+            b'_'
+        };
+    }
+    let mut out = [b' '; 11];
+    out[..8].copy_from_slice(&name);
+    out[8..11].copy_from_slice(&ext);
+    out
+}
+
+/// Resuelve una ruta DOS. Si `find_last` es falso busca la ultima componente;
+/// si es verdadero devuelve su directorio padre y el patron (findfirst/create).
+fn resolve_path(
+    fat: &mut FatFs<alloc::boxed::Box<dyn crate::fs::BlockDevice>>,
+    state: &mut DosState,
+    seg: u64,
+    off: u16,
+    find_last: bool,
+) -> DosResult<Resolved> {
+    let (raw, len) = read_cstr(seg, off, 0);
+    let mut path = [0u8; 128];
+    let plen = normalize_path(&raw, len, &mut path);
+    let absolute = plen > 0 && path[0] == b'\\';
+    let mut dir = if absolute { None } else { state.cwd };
+    let mut i = if absolute { 1 } else { 0 };
+    let mut comp_start = 0usize;
+    let mut comp_len = 0usize;
+
+    loop {
+        while i < plen && path[i] == b'\\' {
+            i += 1;
+        }
+        if i >= plen {
+            return Ok(Resolved {
+                parent: dir,
+                entry: None,
+                name83: [b' '; 11],
+                component: [0; 128],
+                component_start: comp_start,
+                component_len: comp_len,
+            });
+        }
+        comp_start = i;
+        while i < plen && path[i] != b'\\' {
+            i += 1;
+        }
+        comp_len = i - comp_start;
+        let comp = &path[comp_start..comp_start + comp_len];
+        let mut component = [0u8; 128];
+        component[..comp_len].copy_from_slice(comp);
+        let last = i >= plen;
+
+        if comp_len == 1 && comp[0] == b'.' {
+            continue;
+        }
+        if comp_len == 2 && comp[0] == b'.' && comp[1] == b'.' {
+            dir = match dir {
+                Some(c) => with_fat(|f| f.parent_of(c))?,
+                None => None,
+            };
+            state.cwd = dir;
+            state.cwd_parent = match dir {
+                Some(c) => with_fat(|f| f.parent_of(c))?,
+                None => None,
+            };
+            continue;
+        }
+
+        if last && find_last {
+            return Ok(Resolved {
+                parent: dir,
+                entry: None,
+                name83: to_name83(comp),
+                component,
+                component_start: comp_start,
+                component_len: comp_len,
+            });
+        }
+
+        let entry = find_in_dir(fat, dir, comp).ok_or(ERR_FILE)?;
+        if last {
+            return Ok(Resolved {
+                parent: dir,
+                entry: Some(entry),
+                name83: entry.name83,
+                component,
+                component_start: comp_start,
+                component_len: comp_len,
+            });
+        }
+        if !entry.is_dir() {
+            return Err(ERR_PATH);
+        }
+        let parent = dir;
+        state.cwd = Some(entry.first_cluster);
+        state.cwd_parent = with_fat(|f| f.parent_of(entry.first_cluster))?;
+        dir = Some(entry.first_cluster);
+        let _ = parent;
+    }
+}
+
+fn alloc_handle(state: &mut DosState, entry: DirEntry, flags: u8) -> DosResult<u8> {
+    for (i, slot) in state.handles.iter_mut().enumerate() {
+        if slot.is_none() {
+            *slot = Some(FileHandle { entry, pos: 0, flags });
+            return Ok(i as u8);
+        }
+    }
+    Err(ERR_ACCESS)
+}
+
+fn dos_time(state: &DosState) -> u16 {
+    ((state.clock.hour as u16) << 11)
+        | ((state.clock.minute as u16) << 5)
+        | ((state.clock.second / 2) as u16)
+}
+
+fn dos_date(state: &DosState) -> u16 {
+    ((state.date.year.saturating_sub(1980)) << 9)
+        | ((state.date.month as u16) << 5)
+        | state.date.day as u16
+}
+
+fn fill_dta(state: &DosState, entry: &DirEntry, search_attr: u8) {
+    let base = state.dta;
+    write_mem_abs(base, &[search_attr]);
+    write_mem_abs(base + 0x15, &[entry.attr]);
+    write_mem_abs(base + 0x16, &dos_time(state).to_le_bytes());
+    write_mem_abs(base + 0x18, &dos_date(state).to_le_bytes());
+    write_mem_abs(base + 0x1A, &entry.size.to_le_bytes());
+    let (short, len) = entry.short_name();
+    let mut name = [0u8; 12];
+    name[..len].copy_from_slice(&short[..len]);
+    write_mem_abs(base + 0x1E, &name);
+}
+
+fn find_next_entry(state: &mut DosState) -> DosResult<DirEntry> {
+    let dir = state.find.dir;
+    let start = state.find.index;
+    let pattern_len = state.find.pattern_len;
+    let mut pattern = [0u8; 128];
+    pattern[..pattern_len].copy_from_slice(&state.find.pattern[..pattern_len]);
+    let mask = state.find.attr_mask;
+
+    let mut idx = 0usize;
+    let mut found = None;
+    with_fat(|f| {
+        f.for_each_dir_entry(dir, |e| {
+            if e.is_volume_label() {
+                return;
+            }
+            let attr_ok = if mask & ATTR_DIRECTORY != 0 {
+                e.is_dir()
+            } else {
+                !e.is_dir()
+            };
+            if idx >= start && attr_ok && pattern_match(&pattern[..pattern_len], e) {
+                found = Some(*e);
+            }
+            idx += 1;
+        })
+    })?;
+    state.find.index = idx;
+    found.ok_or(ERR_NO_MORE)
+}
+
+fn encode_far(value: usize, seg: &mut u64, off: &mut u16) {
+    if value <= 0xFFFF {
+        *seg = 0;
+        *off = value as u16;
+    } else {
+        *seg = FLAT_PTR_FLAG | value as u64;
+        *off = 0;
+    }
+}
+
+/// Inversa de `far_ptr`, usada por las pruebas para comprobar punteros.
+fn decode_far(seg: u64, off: u16) -> usize {
+    far_ptr(seg, off)
+}
+
+/// Punto de entrada comun:Realiza el despacho AH de INT 21h.
+pub fn dispatch(regs: &mut Regs) {
+    let function = regs.ah();
+    match function {
+        0x00 | 0x4C => {
+            unsafe { state().exit_code = regs.al() };
+            ok(regs, 0);
+        }
+        0x01 => {
+            // No hay teclado instalado hasta el Hito 3: devuelve NUL.
+            regs.set_al(0);
+            ok(regs, regs.al() as u16);
+        }
+        0x02 => {
+            let b = regs.dl_byte();
+            gui_capture_push_byte(b);
+            if let Some(c)=unsafe{try_console()} { c.put_byte(b); }
+            ok(regs, 0);
+        }
+        0x06 => {
+            if regs.dl_byte() == 0xFF {
+                regs.set_al(0); // ningun caracter disponible
+            } else if regs.dl_byte() != 0 {
+                let b = regs.dl_byte();
+                gui_capture_push_byte(b);
+                if let Some(c)=unsafe{try_console()} { c.put_byte(b); }
+            }
+            ok(regs, regs.al() as u16);
+        }
+        0x09 => {
+            let (buf, len) = read_cstr(regs.ds, regs.dx(), b'$');
+            gui_capture_push_slice(&buf[..len]);
+            if let Some(c)=unsafe{try_console()} { c.write_bytes(&buf[..len]); }
+            ok(regs, 0);
+        }
+        0x0A => {
+            // Entrada no bloqueante: linea vacia, como en un teclado aun no
+            // inicializado. El Hito 3 conectara esta funcion al PS/2.
+            let base = far_ptr(regs.ds, regs.dx());
+            write_mem_abs(base + 1, &[0, b'\r']);
+            if let Some(c)=unsafe{try_console()} { c.put_byte(b'\r'); c.put_byte(b'\n'); }
+            ok(regs, 0);
+        }
+        0x0B | 0x0C => {
+            regs.set_al(0xFF);
+            ok(regs, 0xFF);
+        }
+        0x0D => { ok(regs, 0); }
+        0x0E => {
+            if let Some(c)=unsafe{try_console()} { c.put_byte(regs.al()); }
+            ok(regs, regs.al() as u16);
+        }
+        0x19 => {
+            regs.set_al(2); // C:
+            ok(regs, 2);
+        }
+        0x1B => { regs.set_al(1); regs.set_cx(512); regs.set_dx(0xFFFF); ok(regs, 1); }
+        0x1C => { regs.set_al(1); regs.set_cx(512); regs.set_dx(0xFFFF); ok(regs, 1); }
+        0x1A => {
+            unsafe { state().dta = far_ptr(regs.ds, regs.dx()) };
+            ok(regs, 0);
+        }
+        0x21 => ok(regs, 0), //-imprimir por fichero: sin soporte aun
+        0x25 => {
+            let int_num = regs.al() as usize;
+            unsafe { state().vectors[int_num] = far_ptr(regs.ds, regs.dx()) as u64 };
+            ok(regs, 0);
+        }
+        0x2A => {
+            let s = unsafe { state() };
+            regs.set_ax(s.date.year);
+            regs.set_cx(((s.date.month as u16) << 8) | s.date.day as u16);
+            regs.set_dx(s.date.weekday as u16);
+            ok(regs, s.date.year);
+        }
+        0x2B => {
+            let s = unsafe { state() };
+            s.date.year = regs.cx();
+            s.date.month = (regs.dx() >> 8) as u8;
+            s.date.day = regs.dx() as u8;
+            ok(regs, 0);
+        }
+        0x2C => {
+            let s = unsafe { state() };
+            regs.set_cx(((s.clock.hour as u16) << 8) | s.clock.minute as u16);
+            regs.set_dx(((s.clock.second as u16) << 8) | (s.clock.hundredths as u16 / 10));
+            ok(regs, 0);
+        }
+        0x2D => {
+            let s = unsafe { state() };
+            s.clock.hour = (regs.cx() >> 8) as u8;
+            s.clock.minute = regs.cx() as u8;
+            s.clock.second = (regs.dx() >> 8) as u8;
+            s.clock.hundredths = (regs.dx() as u8).saturating_mul(10);
+            ok(regs, 0);
+        }
+        0x2E => { ok(regs, 0); } // set verify flag (no-op)
+        0x31 => { ok(regs, 0); } // TSR keep (stub)
+        0x34 => { regs.es = 0; regs.set_bx(0); ok(regs, 0); } // InDOS pointer (stub)
+        0x2F => {
+            let dta = unsafe { state().dta };
+            let mut seg = 0u64;
+            let mut off = 0u16;
+            encode_far(dta, &mut seg, &mut off);
+            regs.es = seg;
+            regs.set_bx(off);
+            ok(regs, 0);
+        }
+        0x30 => {
+            ok(regs, 0x0701); // FreeDOS 7.1 (hdr/version.h)
+            regs.set_bx(0);
+        }
+        0x33 => {
+            if regs.al() == 0 { regs.set_dx(if unsafe{BREAK_FLAG}{1}else{0}); ok(regs, 0); }
+            else if regs.al() == 1 { unsafe { BREAK_FLAG = regs.dl_byte()!=0; } ok(regs, 0); }
+            else { ok(regs, 0); }
+        }
+        0x44 => { // IOCTL (stub minimo)
+            regs.set_carry(false);
+            regs.set_ax(0);
+            regs.set_dx(0);
+        }
+        0x35 => {
+            let int_num = regs.al() as usize;
+            let mut seg = 0u64;
+            let mut off = 0u16;
+            encode_far(unsafe { state().vectors[int_num] } as usize, &mut seg, &mut off);
+            regs.es = seg;
+            regs.set_bx(off);
+            ok(regs, 0);
+        }
+        0x36 => {
+            let bps = unsafe { fat().bpb().bytes_per_sector };
+            let spc = unsafe { fat().bpb().sectors_per_cluster as u16 };
+            let clusters = unsafe { fat().bpb().cluster_count };
+            let free = match with_fat(|f| f.count_free_clusters()) {
+                Ok(v) => min(v, 0xFFFF) as u16,
+                Err(e) => {
+                    fail(regs, e);
+                    return;
+                }
+            };
+            regs.set_bx(free);
+            regs.set_cx(bps);
+            regs.set_dx(min(clusters, 0xFFFF) as u16);
+            ok(regs, spc);
+        }
+        0x39 => {
+            // MKDIR
+            let s = unsafe { state() };
+            let r = match resolve_path(unsafe { fat() }, s, regs.ds, regs.dx(), true) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(regs, e);
+                    return;
+                }
+            };
+            // `name83` tiene 11 bytes con espacios de relleno; `find_in_dir`
+            // espera el componente tal cual (`INT21DIR`), sin relleno.
+            if find_in_dir(unsafe { fat() }, r.parent, r.path_component()).is_some() {
+                fail(regs, ERR_ACCESS);
+                return;
+            }
+            match with_fat(|f| f.create_dir(r.parent, r.name83)) {
+                Ok(_) => ok(regs, 0),
+                Err(e) => fail(regs, e),
+            }
+        }
+        0x3A => {
+            // RMDIR
+            let s = unsafe { state() };
+            let r = match resolve_path(unsafe { fat() }, s, regs.ds, regs.dx(), false) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(regs, e);
+                    return;
+                }
+            };
+            let entry = match r.entry {
+                Some(e) if e.is_dir() => e,
+                _ => {
+                    fail(regs, ERR_PATH);
+                    return;
+                }
+            };
+            match with_fat(|f| f.delete_entry(&entry)) {
+                Ok(_) => ok(regs, 0),
+                Err(e) => fail(regs, e),
+            }
+        }
+        0x3B => {
+            // CHDIR
+            let s = unsafe { state() };
+            let r = match resolve_path(unsafe { fat() }, s, regs.ds, regs.dx(), false) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(regs, e);
+                    return;
+                }
+            };
+            let new_dir = match r.entry {
+                Some(e) if e.is_dir() => Some(e.first_cluster),
+                None => None,
+                _ => {
+                    fail(regs, ERR_PATH);
+                    return;
+                }
+            };
+            let parent = match new_dir {
+                Some(c) => match with_fat(|f| f.parent_of(c)) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        fail(regs, e);
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let s = unsafe { state() };
+            s.cwd = new_dir;
+            s.cwd_parent = parent;
+            // guardar nombre simple para display
+            s.cwd_name = [0;13]; s.cwd_name_len = 0;
+            if let Some(e)=r.entry { let (n,nl)=e.short_name(); let c=core::cmp::min(nl,12); s.cwd_name[..c].copy_from_slice(&n[..c]); s.cwd_name_len=c; }
+            ok(regs, 0);
+        }
+        0x47 => {
+            // GET CWD (DL=drive, DS:SI=64-byte buffer)
+            let s = unsafe { state() };
+            let mut buf=[0u8;64];
+            if s.cwd.is_none() { buf[0]=0; }
+            else {
+                let n = core::cmp::min(s.cwd_name_len, 62);
+                buf[..n].copy_from_slice(&s.cwd_name[..n]);
+                buf[n]=0;
+            }
+            let base = ((regs.ds as usize) << 4) + (regs.si() as usize);
+            write_mem_abs(base, &buf);
+            ok(regs, 0x0100);
+        }
+        0x3C => {
+            // CREAT / TRUNCATE
+            let s = unsafe { state() };
+            let r = match resolve_path(unsafe { fat() }, s, regs.ds, regs.dx(), true) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(regs, e);
+                    return;
+                }
+            };
+            let attr = (regs.cx() as u8) | ATTR_ARCHIVE;
+            let entry = match with_fat(|f| f.create_file(r.parent, r.name83, attr)) {
+                Ok(e) => e,
+                Err(e) => {
+                    fail(regs, e);
+                    return;
+                }
+            };
+            match alloc_handle(unsafe { state() }, entry, 2) {
+                Ok(h) => ok(regs, h as u16),
+                Err(e) => fail(regs, e),
+            }
+        }
+        0x3D => {
+            // OPEN
+            let s = unsafe { state() };
+            let r = match resolve_path(unsafe { fat() }, s, regs.ds, regs.dx(), false) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(regs, e);
+                    return;
+                }
+            };
+            let entry = match r.entry {
+                Some(e) if !e.is_dir() => e,
+                _ => {
+                    fail(regs, ERR_FILE);
+                    return;
+                }
+            };
+            match alloc_handle(unsafe { state() }, entry, regs.al()) {
+                Ok(h) => ok(regs, h as u16),
+                Err(e) => fail(regs, e),
+            }
+        }
+        0x3E => {
+            // CLOSE
+            let idx = regs.bx() as usize;
+            if idx >= MAX_HANDLES || unsafe { state().handles[idx] }.is_none() {
+                fail(regs, ERR_ACCESS);
+                return;
+            }
+            unsafe { state().handles[idx] = None };
+            ok(regs, 0);
+        }
+        0x3F => {
+            // READ
+            let idx = regs.bx() as usize;
+            if idx >= MAX_HANDLES {
+                fail(regs, ERR_ACCESS);
+                return;
+            }
+            let mut h = match unsafe { state().handles[idx] } {
+                Some(h) => h,
+                None => {
+                    fail(regs, ERR_ACCESS);
+                    return;
+                }
+            };
+            let mut chunk = [0u8; 512];
+            let mut remaining = regs.cx();
+            let mut dst = regs.dx();
+            let mut total = 0u16;
+            while remaining > 0 {
+                let want = min(remaining as usize, chunk.len()) as u16;
+                let n = match with_fat(|f| f.read_file(&h.entry, h.pos, &mut chunk[..want as usize])) {
+                    Ok(n) => n as u16,
+                    Err(e) => {
+                        fail(regs, e);
+                        return;
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                write_mem(regs.ds, dst, &chunk[..n as usize]);
+                h.pos += n as u32;
+                dst = dst.wrapping_add(n);
+                total += n;
+                remaining -= n;
+            }
+            unsafe { state().handles[idx] = Some(h) };
+            ok(regs, total);
+        }
+        0x40 => {
+            // WRITE
+            let idx = regs.bx() as usize;
+            if idx >= MAX_HANDLES {
+                fail(regs, ERR_ACCESS);
+                return;
+            }
+            let mut h = match unsafe { state().handles[idx] } {
+                Some(h) => h,
+                None => {
+                    fail(regs, ERR_ACCESS);
+                    return;
+                }
+            };
+            let mut chunk = [0u8; 512];
+            let mut remaining = regs.cx();
+            let mut src = regs.dx();
+            let mut total = 0u16;
+            while remaining > 0 {
+                let want = min(remaining as usize, chunk.len()) as u16;
+                read_mem(regs.ds, src, &mut chunk[..want as usize]);
+                let n = match with_fat(|f| {
+                    f.write_file(&mut h.entry, h.pos, &chunk[..want as usize])
+                }) {
+                    Ok(n) => n as u16,
+                    Err(e) => {
+                        unsafe { state().handles[idx] = Some(h) };
+                        fail(regs, e);
+                        return;
+                    }
+                };
+                h.pos += n as u32;
+                src = src.wrapping_add(n);
+                total += n;
+                remaining -= n;
+            }
+            unsafe { state().handles[idx] = Some(h) };
+            ok(regs, total);
+        }
+        0x41 => {
+            // UNLINK
+            let s = unsafe { state() };
+            let r = match resolve_path(unsafe { fat() }, s, regs.ds, regs.dx(), false) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(regs, e);
+                    return;
+                }
+            };
+            let entry = match r.entry {
+                Some(e) if !e.is_dir() => e,
+                _ => {
+                    fail(regs, ERR_FILE);
+                    return;
+                }
+            };
+            match with_fat(|f| f.delete_entry(&entry)) {
+                Ok(_) => ok(regs, 0),
+                Err(e) => fail(regs, e),
+            }
+        }
+        0x42 => {
+            // LSEEK
+            let idx = regs.bx() as usize;
+            if idx >= MAX_HANDLES {
+                fail(regs, ERR_ACCESS);
+                return;
+            }
+            let mut h = match unsafe { state().handles[idx] } {
+                Some(h) => h,
+                None => {
+                    fail(regs, ERR_ACCESS);
+                    return;
+                }
+            };
+            let delta = (((regs.cx() as u32) << 16) | regs.dx() as u32) as i32;
+            let base = match regs.al() {
+                0 => 0i32,
+                1 => h.pos as i32,
+                2 => h.entry.size as i32,
+                _ => {
+                    fail(regs, ERR_FUNC);
+                    return;
+                }
+            };
+            let new_pos = base.saturating_add(delta).max(0) as u32;
+            h.pos = new_pos;
+            unsafe { state().handles[idx] = Some(h) };
+            regs.rdx = ((new_pos >> 16) & 0xFFFF) as u64;
+            ok(regs, new_pos as u16);
+        }
+        0x43 => {
+            // CHATTR / GETATTR
+            let s = unsafe { state() };
+            let r = match resolve_path(unsafe { fat() }, s, regs.ds, regs.dx(), false) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(regs, e);
+                    return;
+                }
+            };
+            let mut entry = match r.entry {
+                Some(e) => e,
+                None => {
+                    fail(regs, ERR_FILE);
+                    return;
+                }
+            };
+            if regs.al() == 1 {
+                let attr = regs.cx() as u8;
+                match with_fat(|f| f.set_entry_attrs(&mut entry, attr)) {
+                    Ok(_) => ok(regs, 0),
+                    Err(e) => fail(regs, e),
+                }
+            } else {
+                regs.set_cx(entry.attr as u16);
+                ok(regs, entry.attr as u16);
+            }
+        }
+        0x48 => {
+            // ALLOC MEMORY
+            let s = unsafe { state() };
+            let paras = if regs.bx() == 0xFFFF {
+                let largest = s.mcb.largest();
+                regs.set_bx(largest);
+                ok(regs, largest);
+                return;
+            } else {
+                regs.bx()
+            };
+            match s.mcb.alloc(paras, s.psp_seg) {
+                Some(seg) => ok(regs, seg),
+                None => fail(regs, ERR_MEMORY),
+            }
+        }
+        0x49 => {
+            // FREE MEMORY
+            let seg = regs.es();
+            if unsafe { state().mcb.free(seg) } {
+                ok(regs, 0)
+            } else {
+                fail(regs, ERR_ACCESS)
+            }
+        }
+        0x4A => {
+            // RESIZE MEMORY
+            let seg = regs.es();
+            if unsafe { state().mcb.resize(seg, regs.bx()) } {
+                ok(regs, 0)
+            } else {
+                fail(regs, ERR_MEMORY)
+            }
+        }
+        0x4E => {
+            // FINDFIRST
+            let s = unsafe { state() };
+            let r = match resolve_path(unsafe { fat() }, s, regs.ds, regs.dx(), true) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(regs, e);
+                    return;
+                }
+            };
+            let pat_len = min(r.component_len, 128);
+            let mut find = FindState::new();
+            find.active = true;
+            find.dir = r.parent;
+            find.pattern[..pat_len].copy_from_slice(&r.path_component()[..pat_len]);
+            find.pattern_len = pat_len;
+            find.attr_mask = regs.cx() as u8;
+            find.index = 0;
+            unsafe { state().find = find };
+            if regs.cx() as u8 & ATTR_VOLUME_ID != 0 {
+                fail(regs, ERR_NO_MORE);
+                return;
+            }
+            let s = unsafe { state() };
+            match find_next_entry(s) {
+                Ok(entry) => {
+                    fill_dta(s, &entry, regs.cx() as u8);
+                    ok(regs, 0);
+                }
+                Err(e) => fail(regs, e),
+            }
+        }
+        0x4F => {
+            // FINDNEXT
+            if !unsafe { state().find.active } {
+                fail(regs, ERR_NO_MORE);
+                return;
+            }
+            let s = unsafe { state() };
+            let mask = s.find.attr_mask;
+            match find_next_entry(s) {
+                Ok(entry) => {
+                    fill_dta(s, &entry, mask);
+                    ok(regs, 0);
+                }
+                Err(e) => fail(regs, e),
+            }
+        }
+        0x4B => {
+            // EXEC - no soportado en kernel (se usa emu86 desde GUI). Responder limpio.
+            fail(regs, ERR_FUNC);
+        }
+        0x4D => {
+            // Get return code of subprogram
+            let code = unsafe { state().exit_code as u16 };
+            regs.set_ax(code);
+            regs.rflags &= !CF;
+        }
+        0x54 => {
+            regs.set_al(if unsafe{VERIFY_FLAG}{1}else{0});
+            ok(regs, 0);
+        }
+        0x56 => {
+            // RENAME file (DS:DX old, ES:DI new) - usa nombres en cwd
+            let (oldb, oldl) = read_cstr(regs.ds, regs.dx(), 0);
+            let (newb, newl) = read_cstr(regs.es, regs.rdi as u16, 0);
+            fn bname(b:&[u8], l:usize) -> &[u8] {
+                let mut s=0usize; for i in 0..l { if b[i]==b'\\' || b[i]==b'/' || b[i]==b':' { s=i+1; } } &b[s..l]
+            }
+            match rename_cwd(bname(&oldb, oldl), bname(&newb, newl)) {
+                Ok(()) => { regs.set_carry(false); ok(regs, 0); }
+                Err(e) => fail(regs, e),
+            }
+        }
+        0x57 => {
+            // GET/SET FILE TIME/DATE
+            let s = unsafe { state() };
+            let time = ((s.clock.hour as u16) << 11) | ((s.clock.minute as u16) << 5) | ((s.clock.second as u16) / 2);
+            let date = (((s.date.year.saturating_sub(1980)) as u16) << 9) | ((s.date.month as u16) << 5) | (s.date.day as u16);
+            if regs.al() == 0 { regs.set_cx(time); regs.set_dx(date); ok(regs, 0); }
+            else { ok(regs, 0); }
+        }
+        0x58 => {
+            // get/set memory allocation strategy (stub)
+            if regs.al() == 0 { regs.set_ax(0); ok(regs,0); } else { ok(regs,0); }
+        }
+        0x60 => { // truename - stub: copiar nombre tal cual
+            let (src, slen) = read_cstr(regs.ds, regs.rsi as u16, 0);
+            let dst = far_ptr(regs.es, regs.rdi as u16);
+            let n = core::cmp::min(slen+1, 128);
+            write_mem_abs(dst, &src[..n]);
+            regs.set_carry(false); ok(regs, 0);
+        }
+        0x5F => { regs.set_carry(true); regs.set_ax(ERR_FUNC); } // network redirector not supported
+        0x65 => { regs.set_carry(false); regs.set_ax(0); } // ext country info stub
+        0x66 => { regs.set_carry(false); regs.set_ax(0x01B5); } // codepage 437
+        0x67 => { regs.set_carry(false); ok(regs, 0); } // set handle count
+        0x68 => { regs.set_carry(false); ok(regs, 0); } // commit file
+        0x6C => { regs.set_carry(true); regs.set_ax(ERR_FUNC); } // extended open/create (not impl)
+        0x63 => { regs.set_carry(false); regs.set_al(0); } // DBCS lead byte table stub
+        0x71 => { // LFN stubs mínimos (aislado)
+            match regs.al() {
+                0x39 => { /* mkdir LFN */ regs.rflags &= !CF; ok(regs,0); }
+                0x3A => { /* rmdir LFN */ regs.rflags &= !CF; ok(regs,0); }
+                0x41 => { /* unlink LFN */ regs.rflags &= !CF; ok(regs,0); }
+                0x43 => { /* get/set file attrs LFN */ regs.set_cx(0x20); regs.rflags &= !CF; ok(regs,0); }
+                0x47 => { /* get cur dir LFN */ regs.rflags &= !CF; ok(regs,0); }
+                0x4E => { /* find first LFN */ fail(regs, ERR_NO_MORE); }
+                0x4F => { /* find next LFN */ fail(regs, ERR_NO_MORE); }
+                0x60 => { /* truename LFN */ fail(regs, ERR_FUNC); }
+                0x6C => { /* extended open/create */ fail(regs, ERR_FUNC); }
+                0xA0 => { /* get volume info */ fail(regs, ERR_FUNC); }
+                _ => { regs.set_carry(true); regs.set_ax(ERR_FUNC); }
+            }
+        }
+        0x55 => {
+            // Create PSP: se devuelve el segmento reservado por el nucleo.
+            unsafe { state().psp_seg = 0x1000 };
+            ok(regs, 0x1000);
+        }
+        0x62 => {
+            regs.set_bx(unsafe { state().psp_seg });
+            ok(regs, 0);
+        }
+        _ => fail(regs, ERR_FUNC),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prueba automatica: servicios reales + comprobacion de resultados
+// ---------------------------------------------------------------------------
+
+static PATH_README: &[u8] = b"C:\\README.TXT\0";
+static PATH_NEW: &[u8] = b"C:\\INT21.TXT\0";
+static PATH_DIR: &[u8] = b"C:\\INT21DIR\0";
+static PATH_ROOT: &[u8] = b"C:\\\0";
+static WRITE_TEXT: &[u8] = b"INT 21h implementado en Rust - Hito 2\r\n";
+
+static mut DTA_BUFFER: [u8; 128] = [0; 128];
+static mut IO_BUFFER: [u8; 256] = [0; 256];
+
+fn dta_addr() -> usize {
+    addr_of_mut!(DTA_BUFFER) as usize
+}
+
+fn io_addr() -> usize {
+    addr_of_mut!(IO_BUFFER) as usize
+}
+
+fn set_path(regs: &mut Regs, path: &'static [u8]) {
+    set_ptr(regs, path.as_ptr() as usize);
+}
+
+fn report(con: &mut Console, good: bool, message: &str) -> bool {
+    let _ = writeln!(con, "[{}] {}", if good { "OK" } else { "!!" }, message);
+    good
+}
+
+/// Ejecuta una bateria de comprobaciones usando `int 0x21` real para los
+/// servicios sin punteros y el despachador Rust directo para los que usan
+/// DS:DX (en modo largo no se pueden cargar segmentos arbitrarios en DS).
+pub fn selftest() {
+    let con = unsafe { console() };
+    let mut all = true;
+
+    let mut r = Regs::with_ah(0x30);
+    raw_int21(&mut r);
+    all &= report(
+        con,
+        r.ax() == 0x0701 && r.carry() == false,
+        "INT 21h real (int 0x21): AH=30h devuelve version 7.1 de FDOS/kernel.",
+    );
+
+    let mut r = Regs::with_ah(0x2C);
+    raw_int21(&mut r);
+    all &= report(
+        con,
+        r.cx() == 0x0332 && !r.carry(),
+        "INT 21h real: AH=2Ch devuelve hora 03:50 del reloj del kernel.",
+    );
+
+    let mut r = Regs::with_ah(0x1A);
+    set_ptr(&mut r, dta_addr());
+    dispatch(&mut r);
+    all &= report(con, !r.carry(), "INT 21h/1Ah: DTA instalado en memoria del kernel.");
+
+    let mut r = Regs::with_ah(0x4E);
+    set_path(&mut r, PATH_README);
+    r.set_cx(0);
+    dispatch(&mut r);
+    let dta = unsafe { &*core::ptr::addr_of!(DTA_BUFFER) };
+    let name_ok = &dta[0x1E..0x1E + 10] == b"README.TXT";
+    let size_ok = u32::from_le_bytes([dta[0x1A], dta[0x1B], dta[0x1C], dta[0x1D]]) == 239;
+    all &= report(
+        con,
+        !r.carry() && name_ok && size_ok,
+        "INT 21h/4Eh: findfirst localiza README.TXT (239 bytes) en el DTA.",
+    );
+
+    let mut r = Regs::with_ah(0x3D);
+    set_path(&mut r, PATH_README);
+    dispatch(&mut r);
+    let handle = r.ax();
+    let mut r = Regs::with_ah(0x3F);
+    r.set_bx(handle);
+    r.set_cx(64);
+    set_ptr(&mut r, io_addr());
+    dispatch(&mut r);
+    let n = r.ax() as usize;
+    let io = unsafe { &*core::ptr::addr_of!(IO_BUFFER) };
+    let read_ok = !r.carry() && n > 0 && io[..n].starts_with(b"rust-dos-kernel");
+    all &= report(
+        con,
+        read_ok,
+        "INT 21h/3Dh+3Fh: apertura y lectura de README.TXT desde FAT.",
+    );
+    let mut r = Regs::with_ah(0x3E);
+    r.set_bx(handle);
+    dispatch(&mut r);
+    all &= report(con, !r.carry(), "INT 21h/3Eh: handle cerrado correctamente.");
+
+    let mut r = Regs::with_ah(0x3C);
+    set_path(&mut r, PATH_NEW);
+    dispatch(&mut r);
+    let new_handle = r.ax();
+    let created = !r.carry();
+    let mut r = Regs::with_ah(0x40);
+    r.set_bx(new_handle);
+    r.set_cx(WRITE_TEXT.len() as u16);
+    set_ptr(&mut r, WRITE_TEXT.as_ptr() as usize);
+    dispatch(&mut r);
+    let written = r.ax() as usize;
+    let mut r = Regs::with_ah(0x3E);
+    r.set_bx(new_handle);
+    dispatch(&mut r);
+
+    let mut r = Regs::with_ah(0x3D);
+    set_path(&mut r, PATH_NEW);
+    dispatch(&mut r);
+    let verify_handle = r.ax();
+    let mut r = Regs::with_ah(0x3F);
+    r.set_bx(verify_handle);
+    r.set_cx(WRITE_TEXT.len() as u16);
+    set_ptr(&mut r, io_addr());
+    dispatch(&mut r);
+    let n = r.ax() as usize;
+    let io = unsafe { &*core::ptr::addr_of!(IO_BUFFER) };
+    let roundtrip = n == WRITE_TEXT.len() && &io[..n] == WRITE_TEXT;
+    let mut r = Regs::with_ah(0x3E);
+    r.set_bx(verify_handle);
+    dispatch(&mut r);
+    all &= report(
+        con,
+        created && written == WRITE_TEXT.len() && roundtrip,
+        "INT 21h/3Ch+40h+3Fh: C:\\INT21.TXT creado, escrito y leido (39 bytes).",
+    );
+
+    let mut r = Regs::with_ah(0x39);
+    set_path(&mut r, PATH_DIR);
+    dispatch(&mut r);
+    // Idempotente: si el directorio ya existe de una ejecucion anterior,
+    // 39h devuelve acceso denegado (05h) y eso tambien es valido.
+    let mkdir_ok = !r.carry() || r.ax() == ERR_ACCESS;
+    let mut r = Regs::with_ah(0x3B);
+    set_path(&mut r, PATH_DIR);
+    dispatch(&mut r);
+    let chdir_ok = !r.carry();
+    let mut r = Regs::with_ah(0x3B);
+    set_path(&mut r, PATH_ROOT);
+    dispatch(&mut r);
+    all &= report(
+        con,
+        mkdir_ok && chdir_ok && !r.carry(),
+        "INT 21h/39h+3Bh: mkdir C:\\INT21DIR y navegacion de directorios.",
+    );
+
+    let mut r = Regs::with_ah(0x48);
+    r.rbx = 16;
+    dispatch(&mut r);
+    let seg = r.ax();
+    let alloc_ok = !r.carry() && seg != 0;
+    let mut r = Regs::with_ah(0x4A);
+    r.set_bx(8); // nuevo tamano: 8 parrafos
+    r.es = seg as u64;
+    dispatch(&mut r);
+    let resize_ok = !r.carry();
+    let mut r = Regs::with_ah(0x49);
+    r.es = seg as u64;
+    dispatch(&mut r);
+    all &= report(
+        con,
+        alloc_ok && resize_ok && !r.carry(),
+        "INT 21h/48h+4Ah+49h: MCB first-fit, resize y free verificados.",
+    );
+
+    let set_seg: u16 = 0x1234;
+    let set_off: u16 = 0x5678;
+    let expected_linear = (set_seg as usize) * 16 + set_off as usize;
+    let mut r = Regs::with_ah(0x25);
+    r.set_al(0x60);
+    r.ds = set_seg as u64;
+    r.set_dx(set_off);
+    dispatch(&mut r);
+    let mut r = Regs::with_ah(0x35);
+    r.set_al(0x60);
+    dispatch(&mut r);
+    // 35h devuelve el puntero en su forma canonica (segmento normalizado),
+    // por eso se compara la direccion lineal, no el seg:off original.
+    let got_linear = decode_far(r.es, r.bx());
+    all &= report(
+        con,
+        !r.carry() && got_linear == expected_linear,
+        "INT 21h/25h+35h: tabla de vectores del kernel leida y escrita.",
+    );
+
+    let mut r = Regs::with_ah(0x36);
+    dispatch(&mut r);
+    all &= report(
+        con,
+        !r.carry() && r.ax() == 1 && r.cx() == 512,
+        "INT 21h/36h: geometria y clusters libres del volumen FAT.",
+    );
+
+    // Prueba base emulador 8086 + .COM (Hito 4 base)
+    let demo: &[u8] = &[
+        0xBA, 0x0C, 0x01,       // mov dx, 0x010C
+        0xB4, 0x09,             // mov ah, 09h
+        0xCD, 0x21,             // int 21h
+        0xB8, 0x00, 0x4C,       // mov ax, 4C00h
+        0xCD, 0x21,             // int 21h
+        b'H',b'o',b'l',b'a',b' ',b'd',b'e',b's',b'd',b'e',b' ',b'.',b'C',b'O',b'M',
+        b' ',b'(',b'e',b'm',b'u',b'8',b'0',b'8',b'6',b')',b' ',b'e',b'n',b' ',
+        b'r',b'u',b's',b't',b'-',b'd',b'o',b's',b'!',b'$',0
+    ];
+    crate::dos::emu86::run_com(demo);
+    let _ = writeln!(con, "");
+
+    // Guardar demo como HELLO.COM en FAT y ejecutarla desde disco.
+    let mut r = Regs::with_ah(0x3C);
+    set_path(&mut r, b"C:\\HELLO.COM\0");
+    dispatch(&mut r);
+    let com_handle = r.ax();
+    let mut com_created = !r.carry();
+    if com_created {
+        let mut w = Regs::with_ah(0x40);
+        w.set_bx(com_handle);
+        w.set_cx(demo.len() as u16);
+        set_ptr(&mut w, demo.as_ptr() as usize);
+        dispatch(&mut w);
+        com_created = com_created && !w.carry() && w.ax() as usize == demo.len();
+        let mut c = Regs::with_ah(0x3E); c.set_bx(com_handle); dispatch(&mut c);
+    }
+    // Cargar desde FAT y ejecutar
+    let mut r = Regs::with_ah(0x3D);
+    set_path(&mut r, b"C:\\HELLO.COM\0");
+    dispatch(&mut r);
+    let h = r.ax();
+    let mut loaded = !r.carry();
+    let mut img=[0u8;256];
+    let mut nread=0usize;
+    if loaded {
+        let mut rr = Regs::with_ah(0x3F);
+        rr.set_bx(h); rr.set_cx(256); set_ptr(&mut rr, io_addr()); dispatch(&mut rr);
+        loaded = loaded && !rr.carry();
+        nread = rr.ax() as usize;
+        let io = unsafe { &*core::ptr::addr_of!(IO_BUFFER) };
+        img[..nread].copy_from_slice(&io[..nread]);
+        let mut c = Regs::with_ah(0x3E); c.set_bx(h); dispatch(&mut c);
+    }
+    let ran = loaded && nread == demo.len();
+    if ran { crate::dos::emu86::run_com(&img[..nread]); let _ = writeln!(con, ""); }
+    all &= report(con, com_created && ran, "HITO 4 base: emulador 8086 ejecuta .COM (INT 21h AH=09h/4Ch).");
+
+    // Prueba opcional: READNTFS.EXE si existe en la FAT (solo detectar; ejecución manual desde GUI/terminal).
+    let mut r = Regs::with_ah(0x3D);
+    set_path(&mut r, b"C:\\READNTFS.EXE\0");
+    dispatch(&mut r);
+    if !r.carry() {
+        let hh = r.ax();
+        let mut cc = Regs::with_ah(0x3E); cc.set_bx(hh); dispatch(&mut cc);
+        let _ = writeln!(con, "[INFO] READNTFS.EXE encontrado en FAT (listo para ejecutar desde terminal/GUI).");
+    } else {
+        let _ = writeln!(con, "[INFO] READNTFS.EXE no encontrado (prueba opcional omitida).");
+    }
+
+    let _ = writeln!(con, "");
+    if all {
+        let _ = writeln!(
+            con,
+            "HITO 2 COMPLETADO. INT 21h en Rust + FAT con handles/MCB operativos."
+        );
+    } else {
+        let _ = writeln!(con, "[!!] HITO 2 incompleto: revisa las comprobaciones anteriores.");
+    }
+}

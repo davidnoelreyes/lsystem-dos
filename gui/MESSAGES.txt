@@ -1,0 +1,7 @@
+# Lastest CVS version notes. (Please add the lastest note at the top)
+
+
+[02/09/2004] Julien : Complete clean build. (misc updates)
+
+[28/07/2004] Julien : I've started a 3rd party project "codename costa" wich will use ozone. It will be a Mass On Line Multiplayer Game.
+			So i will certainly make some changes to kernel to make it more performent to be able to run codename costa.

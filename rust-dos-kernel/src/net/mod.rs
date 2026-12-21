@@ -1,0 +1,11 @@
+pub mod nic_detect;
+pub mod drivers;
+pub mod pktdrv;
+pub mod e1000;
+pub mod rtl8139;
+pub mod virtio_net;
+pub mod pcnet;
+pub mod ne2000;
+pub mod selftest;
+pub mod http;
+pub mod store_selftest;

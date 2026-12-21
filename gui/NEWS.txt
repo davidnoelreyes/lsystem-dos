@@ -1,0 +1,30 @@
+Next release
+
+Launch date : 15/11/2004
+
+[0.6.0.0]
+
+# User side
+
+ + TicTacToe Game
+ + Mines Game (works now)
+ + Run tool
+ + Drag'n'drop items in lists and treeviews : it allow you to drag individuals files in the Navigateur
+ + More errors reports
+ + Ability to resize parts of a window (in navigateur you can resize the tree part)
+ * Better graphics methods
+ * Misc optimisations
+ * Many, many bug fixes
+
+# Develloper side
+
+ + memfile : allow to work on memory with file standart functions
+ + In-build multiple mouse cursors support
+ + Widget spliters (allow to resize parts of a window)
+ + Smart auto-resize in scrollbars : you no more need to set autoresize for scrollbars
+ + iWidget now working
+ + Error handlers
+ + API documentation (incoplete)
+ * Misc changes in API
+ * Misc simplifications
+

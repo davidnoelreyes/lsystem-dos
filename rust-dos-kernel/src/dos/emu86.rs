@@ -1,0 +1,695 @@
+//! Emulador 8086 minimo (Hito 4, base). Ejecuta .COM en un espacio de 64 KiB.
+//! Subconjunto suficiente para programas simples (INT 21h/20h, MOV, JMP, CALL,
+//! PUSH/POP, operaciones basicas). No es un emulador completo de PC.
+
+use super::regs::Regs;
+use super::int21;
+use crate::arch::serial::SerialPort;
+use core::fmt::Write;
+
+const MEM_SIZE: usize = 1024 * 1024; // 1 MiB espacio DOS
+
+pub struct Cpu8086 {
+    pub ax: u16,
+    pub bx: u16,
+    pub cx: u16,
+    pub dx: u16,
+    pub si: u16,
+    pub di: u16,
+    pub bp: u16,
+    pub sp: u16,
+    pub ip: u16,
+    pub cs: u16,
+    pub ds: u16,
+    pub es: u16,
+    pub ss: u16,
+    pub flags: u16, // bit0 CF, bit6 ZF, bit7 SF
+    pub halted: bool,
+}
+
+impl Cpu8086 {
+    pub fn new() -> Self {
+        Self {
+            ax: 0, bx: 0, cx: 0, dx: 0, si: 0, di: 0, bp: 0, sp: 0xFFFE,
+            ip: 0x100, cs: 0, ds: 0, es: 0, ss: 0, flags: 0x0002, halted: false,
+        }
+    }
+
+    fn mem(&self, mem: &[u8; MEM_SIZE], seg: u16, off: u16) -> u8 {
+        let addr = ((seg as usize) << 4).wrapping_add(off as usize) & 0xFFFFF;
+        mem[addr]
+    }
+    fn mem16(&self, mem: &[u8; MEM_SIZE], seg: u16, off: u16) -> u16 {
+        let lo = self.mem(mem, seg, off) as u16;
+        let hi = self.mem(mem, seg, off.wrapping_add(1)) as u16;
+        lo | (hi << 8)
+    }
+    fn set_mem(&self, mem: &mut [u8; MEM_SIZE], seg: u16, off: u16, v: u8) {
+        let addr = ((seg as usize) << 4).wrapping_add(off as usize) & 0xFFFFF;
+        mem[addr] = v;
+    }
+    fn set_mem16(&self, mem: &mut [u8; MEM_SIZE], seg: u16, off: u16, v: u16) {
+        self.set_mem(mem, seg, off, v as u8);
+        self.set_mem(mem, seg, off.wrapping_add(1), (v >> 8) as u8);
+    }
+    fn push(&mut self, mem: &mut [u8; MEM_SIZE], v: u16) {
+        self.sp = self.sp.wrapping_sub(2);
+        self.set_mem16(mem, self.ss, self.sp, v);
+    }
+    fn pop(&mut self, mem: &[u8; MEM_SIZE]) -> u16 {
+        let v = self.mem16(mem, self.ss, self.sp);
+        self.sp = self.sp.wrapping_add(2);
+        v
+    }
+    fn fetch8(&mut self, mem: &[u8; MEM_SIZE]) -> u8 {
+        let v = self.mem(mem, self.cs, self.ip);
+        self.ip = self.ip.wrapping_add(1);
+        v
+    }
+    fn fetch16(&mut self, mem: &[u8; MEM_SIZE]) -> u16 {
+        let lo = self.fetch8(mem) as u16;
+        let hi = self.fetch8(mem) as u16;
+        lo | (hi << 8)
+    }
+
+    fn set_zs8(&mut self, v: u8) { self.flags &= !(0x0040 | 0x0080); if v == 0 { self.flags |= 0x0040; } if v & 0x80 != 0 { self.flags |= 0x0080; } }
+    fn set_zs16(&mut self, v: u16) { self.flags &= !(0x0040 | 0x0080); if v == 0 { self.flags |= 0x0040; } if v & 0x8000 != 0 { self.flags |= 0x0080; } }
+    fn zf(&self) -> bool { self.flags & 0x0040 != 0 }
+    fn cf(&self) -> bool { self.flags & 0x0001 != 0 }
+    fn sf(&self) -> bool { self.flags & 0x0080 != 0 }
+
+    fn get_reg8(&self, r: u8) -> u8 {
+        match r { 0=> (self.ax & 0xFF) as u8, 1=> (self.cx & 0xFF) as u8, 2=> (self.dx & 0xFF) as u8, 3=> (self.bx & 0xFF) as u8,
+            4=> (self.ax>>8) as u8, 5=> (self.cx>>8) as u8, 6=> (self.dx>>8) as u8, 7=> (self.bx>>8) as u8, _=>0 }
+    }
+    fn set_reg8(&mut self, r: u8, v: u8) {
+        match r {
+            0=> self.ax = (self.ax & 0xFF00) | v as u16,
+            1=> self.cx = (self.cx & 0xFF00) | v as u16,
+            2=> self.dx = (self.dx & 0xFF00) | v as u16,
+            3=> self.bx = (self.bx & 0xFF00) | v as u16,
+            4=> self.ax = (self.ax & 0x00FF) | ((v as u16)<<8),
+            5=> self.cx = (self.cx & 0x00FF) | ((v as u16)<<8),
+            6=> self.dx = (self.dx & 0x00FF) | ((v as u16)<<8),
+            7=> self.bx = (self.bx & 0x00FF) | ((v as u16)<<8),
+            _=>{}
+        }
+    }
+    fn get_reg16(&self, r: u8) -> u16 {
+        match r { 0=>self.ax,1=>self.cx,2=>self.dx,3=>self.bx,4=>self.sp,5=>self.bp,6=>self.si,7=>self.di,_=>0 }
+    }
+    fn set_reg16(&mut self, r: u8, v: u16) {
+        match r { 0=>self.ax=v,1=>self.cx=v,2=>self.dx=v,3=>self.bx=v,4=>self.sp=v,5=>self.bp=v,6=>self.si=v,7=>self.di=v,_=>{} }
+    }
+    fn get_sreg(&self, r: u8) -> u16 { match r { 0=>self.es,1=>self.cs,2=>self.ss,3=>self.ds,_=>0 } }
+    fn set_sreg(&mut self, r: u8, v: u16) { match r { 0=>self.es=v,1=>self.cs=v,2=>self.ss=v,3=>self.ds=v,_=>{} } }
+
+    fn rm_addr(&mut self, mem: &[u8; MEM_SIZE], modrm: u8) -> (u16,u16) {
+        let m = (modrm >> 6) & 3;
+        let rm = modrm & 7;
+        if m == 3 { return (0, 0); }
+        let mut seg = self.ds;
+        let mut off: u16 = match rm {
+            0 => self.bx.wrapping_add(self.si),
+            1 => self.bx.wrapping_add(self.di),
+            2 => { seg = self.ss; self.bp.wrapping_add(self.si) }
+            3 => { seg = self.ss; self.bp.wrapping_add(self.di) }
+            4 => self.si,
+            5 => self.di,
+            6 => { if m == 0 { self.fetch16(mem) } else { seg = self.ss; self.bp } }
+            7 => self.bx,
+            _ => 0,
+        };
+        if m == 1 { let d = self.fetch8(mem) as i8 as i16 as u16; off = off.wrapping_add(d); }
+        else if m == 2 { let d = self.fetch16(mem); off = off.wrapping_add(d); }
+        (seg, off)
+    }
+    fn rm8_get(&mut self, mem: &[u8; MEM_SIZE], modrm: u8) -> u8 {
+        let m=(modrm>>6)&3; let rm=modrm&7;
+        if m==3 { return self.get_reg8(rm); }
+        let (seg,off)=self.rm_addr(mem, modrm);
+        self.mem(mem,seg,off)
+    }
+    fn rm8_set(&mut self, mem: &mut [u8; MEM_SIZE], modrm: u8, v:u8) {
+        let m=(modrm>>6)&3; let rm=modrm&7;
+        if m==3 { self.set_reg8(rm,v); return; }
+        let (seg,off)=self.rm_addr(mem, modrm);
+        self.set_mem(mem,seg,off,v);
+    }
+    fn rm16_get(&mut self, mem: &[u8; MEM_SIZE], modrm: u8) -> u16 {
+        let m=(modrm>>6)&3; let rm=modrm&7;
+        if m==3 { return self.get_reg16(rm); }
+        let (seg,off)=self.rm_addr(mem, modrm);
+        self.mem16(mem,seg,off)
+    }
+    fn rm16_set(&mut self, mem: &mut [u8; MEM_SIZE], modrm: u8, v:u16) {
+        let m=(modrm>>6)&3; let rm=modrm&7;
+        if m==3 { self.set_reg16(rm,v); return; }
+        let (seg,off)=self.rm_addr(mem, modrm);
+        self.set_mem16(mem,seg,off,v);
+    }
+
+    fn do_int(&mut self, mem: &mut [u8; MEM_SIZE], num: u8) {
+        if num == 0x20 { self.halted = true; return; }
+        if num == 0x21 {
+            let mut regs = Regs::zero();
+            regs.rax = self.ax as u64;
+            regs.rbx = self.bx as u64;
+            regs.rcx = self.cx as u64;
+            regs.rdx = self.dx as u64;
+            regs.rsi = self.si as u64;
+            regs.rdi = self.di as u64;
+            // DS:DX -> puntero lineal al buffer dentro de la memoria emulada.
+            // Usamos el flag FLAT_PTR via addr_to_far inverso: pasamos segmento plano 0 y dx como offset
+            // pero la memoria emulada es un array propio. Para soportarlo, cuando DS==0 usamos
+            // la direccion como offset en mem[].
+            // Mapeo: si ds==0, base = &mem[0], puntero = dx.
+            // Para simplificar: copiamos a una ventana temporal no es posible sin alloc.
+            // En su lugar, inyectamos DS como base lineal del buffer emulado.
+            let base = mem.as_ptr() as u64;
+            let ds_base = base + ((self.ds as u64) << 4);
+            regs.ds = 1u64<<63 | ds_base; // FLAT_PTR_FLAG
+            regs.es = 1u64<<63 | (base + ((self.es as u64) << 4));
+            // dx ya esta en rdx
+            // Para AH=4Ch terminar
+            let ah = (self.ax >> 8) as u8;
+            if ah == 0x4C || ah == 0x00 { self.halted = true; return; }
+            int21::dispatch(&mut regs);
+            self.ax = regs.ax();
+            self.bx = regs.bx();
+            self.cx = regs.cx();
+            self.dx = regs.dx();
+            if regs.carry() { self.flags |= 1; } else { self.flags &= !1; }
+            return;
+        }
+        // INT 10h (video BIOS) - stubs mínimos
+        if num == 0x10 {
+            let ah = (self.ax >> 8) as u8;
+            match ah {
+                0x00 => { /* set video mode - ignore */ }
+                0x02 => { /* set cursor pos - ignore */ }
+                0x03 => { self.cx = 0x0607; self.dx = 0; } // cursor pos/shape
+                0x06 | 0x07 => { /* scroll - ignore */ }
+                0x08 => { self.ax = 0x0720; } // read char/attr
+                0x0E => { /* teletype output - ignore */ }
+                0x0F => { self.ax = 0x5003; self.bx = 0; } // get video mode
+                0x1A => { self.ax = 0x1A1A; self.bx = 0x0008; self.cx = 0x0000; }
+                _ => {}
+            }
+            return;
+        }
+        // INT 16h (keyboard BIOS)
+        if num == 0x16 {
+            let ah = (self.ax >> 8) as u8;
+            match ah {
+                0x00 | 0x10 => { self.ax = 0; } // no key
+                0x01 | 0x11 => { self.flags |= 0x40; } // ZF=1 no key available
+                0x02 => { self.ax = 0; }
+                _ => {}
+            }
+            return;
+        }
+        // INT 15h (servicios sistema) - stubs
+        if num == 0x15 {
+            let ah = (self.ax >> 8) as u8;
+            match ah {
+                0x88 => { self.ax = 0; self.flags &= !1; } // extended memory size
+                0xC0 => { self.flags |= 1; } // no config table
+                _ => { self.flags |= 1; }
+            }
+            return;
+        }
+        // INT 1Ah (timer/RTC)
+        if num == 0x1A {
+            let ah = (self.ax >> 8) as u8;
+            match ah {
+                0x00 => { self.cx = 0; self.dx = 0; }
+                0x02 => { self.cx = 0x1234; self.dx = 0x5600; self.flags &= !1; }
+                0x04 => { self.cx = 0x2026; self.dx = 0x1217; self.flags &= !1; }
+                _ => { self.flags &= !1; }
+            }
+            return;
+        }
+        // INT 2Fh (multiplex) - XMS / DPMI detection
+        if num == 0x2F {
+            if self.ax == 0x4300 { self.ax = 0x0080; return; } // XMS instalado
+            if self.ax == 0x4310 { self.es = 0; self.bx = 0; return; } // entry stub (no usable real)
+            if self.ax == 0x1687 {
+                // DPMI host presente (fase base): reportar versión/entry stub
+                let (ax,bx,cx,dx) = crate::dpmi_host::int2f_1687();
+                self.ax = ax; self.bx = bx; self.cx = cx; self.dx = dx; self.si = 0; self.es = 0; self.di = 0;
+                return;
+            }
+            if self.ax == 0x1686 { self.ax = 0; return; } // no mode switch
+            if (self.ax >> 8) == 0x16 { self.ax = 0; return; }
+            self.ax = 0;
+            return;
+        }
+        // INT 67h (EMS/VCPI)
+        if num == 0x67 {
+            let mut r = crate::vcpi::VcpiRegs { ax:self.ax,bx:self.bx,cx:self.cx,dx:self.dx,si:self.si,di:self.di,es:self.es };
+            let _ = crate::vcpi::handle_int67(&mut r);
+            self.ax=r.ax; self.bx=r.bx; self.cx=r.cx; self.dx=r.dx; self.si=r.si; self.di=r.di; self.es=r.es;
+            return;
+        }
+        // INT 31h (DPMI) - fase 3: delega en dpmi_host (base real, sin PM completo)
+        if num == 0x31 {
+            let ax = self.ax;
+            // 0300h Simulate Real Mode Interrupt (DPMI). Usa estructura DPMI_REGS en ES:DI (emulada).
+            if ax == 0x0300 {
+                let int_no = self.bx as u8; // BL
+                let di = self.di as usize;
+                let es = self.es as usize;
+                let base = ((es << 4) + di) & 0xFFFFF;
+                let rd16 = |m:&[u8;MEM_SIZE], off:usize| -> u16 {
+                    let a=(base+off)&0xFFFFF; u16::from_le_bytes([m[a], m[(a+1)&0xFFFFF]])
+                };
+                let rd32 = |m:&[u8;MEM_SIZE], off:usize| -> u32 {
+                    let a=(base+off)&0xFFFFF; u32::from_le_bytes([m[a], m[(a+1)&0xFFFFF], m[(a+2)&0xFFFFF], m[(a+3)&0xFFFFF]])
+                };
+                let wr16 = |m:&mut [u8;MEM_SIZE], off:usize, v:u16| {
+                    let a=(base+off)&0xFFFFF; let b=v.to_le_bytes(); m[a]=b[0]; m[(a+1)&0xFFFFF]=b[1];
+                };
+                let wr32 = |m:&mut [u8;MEM_SIZE], off:usize, v:u32| {
+                    let a=(base+off)&0xFFFFF; let b=v.to_le_bytes(); m[a]=b[0]; m[(a+1)&0xFFFFF]=b[1]; m[(a+2)&0xFFFFF]=b[2]; m[(a+3)&0xFFFFF]=b[3];
+                };
+                // cargar registros desde struct (DPMI_REGS: DI,SI,BP,res,BX,DX,CX,AX,flags,ES,DS,FS,GS,IP,CS,SP,SS)
+                let old_ax=self.ax; let old_bx=self.bx; let old_cx=self.cx; let old_dx=self.dx; let old_si=self.si; let old_di=self.di; let old_bp=self.bp; let old_ds=self.ds; let old_es=self.es;
+                self.di = rd16(mem,0x00); self.si = rd16(mem,0x04); self.bp = rd16(mem,0x08);
+                self.bx = rd16(mem,0x10); self.dx = rd16(mem,0x14); self.cx = rd16(mem,0x18); self.ax = rd16(mem,0x1C);
+                let rflags = rd16(mem,0x20); self.ds = rd16(mem,0x22); self.es = rd16(mem,0x24);
+                // ejecutar int
+                self.flags = (self.flags & 0xFF00) | (rflags & 0x00FF);
+                self.do_int(mem, int_no);
+                // escribir de vuelta
+                wr16(mem,0x00,self.di); wr16(mem,0x04,self.si); wr16(mem,0x08,self.bp);
+                wr16(mem,0x10,self.bx); wr16(mem,0x14,self.dx); wr16(mem,0x18,self.cx); wr16(mem,0x1C,self.ax);
+                wr16(mem,0x20,(self.flags & 0x00FF) | (rflags & 0xFF00)); wr16(mem,0x22,self.ds); wr16(mem,0x24,self.es);
+                // restaurar regs del llamador DPMI (excepto carry)
+                self.ax=old_ax; self.bx=old_bx; self.cx=old_cx; self.dx=old_dx; self.si=old_si; self.di=old_di; self.bp=old_bp; self.ds=old_ds; self.es=old_es;
+                self.flags &= !1;
+                let mut s=SerialPort::com1(); let _=writeln!(s, "[emu86] INT 31h/0300 sim INT {:02X} (DPMI_REGS)", int_no);
+                return;
+            }
+            // 0500h: get free memory information (ES:DI buffer)
+            if ax == 0x0500 {
+                let base = ((self.es as usize) << 4).wrapping_add(self.di as usize) & 0xFFFFF;
+                let wr32m = |m:&mut [u8;MEM_SIZE], off:usize, v:u32| { let a=(base+off)&0xFFFFF; let b=v.to_le_bytes(); m[a]=b[0]; m[(a+1)&0xFFFFF]=b[1]; m[(a+2)&0xFFFFF]=b[2]; m[(a+3)&0xFFFFF]=b[3]; };
+                // estructura DPMI FreeMemInfo (48 bytes)
+                for i in 0..48 { let a=(base+i)&0xFFFFF; mem[a]=0; }
+                wr32m(mem, 0x00, 0x00FF0000); // largest available free block
+                wr32m(mem, 0x04, 0x00FF0000); // max unlocked page alloc
+                wr32m(mem, 0x08, 0x0000FFFF); // max locked page alloc
+                wr32m(mem, 0x0C, 0x00010000); // linear addr space size pages
+                wr32m(mem, 0x10, 0x0000FF00); // unlocked pages
+                wr32m(mem, 0x14, 0x00000100); // free physical pages
+                wr32m(mem, 0x18, 0x00010000); // total physical pages
+                wr32m(mem, 0x1C, 0x00010000); // free linear addr space pages
+                wr32m(mem, 0x20, 0x00001000); // swap/file partition pages
+                self.flags &= !1;
+                return;
+            }
+            let (rax,rbx,rcx,rdx,carry) = crate::dpmi_host::int31_dispatch(self.ax, self.bx, self.cx, self.dx);
+            self.ax=rax; self.bx=rbx; self.cx=rcx; self.dx=rdx;
+            if carry { self.flags |= 1; } else { self.flags &= !1; }
+            let mut s=SerialPort::com1(); let _=writeln!(s, "[emu86] INT 31h DPMI AX={:04X} carry={}", ax, carry as u8);
+            return;
+        }
+        // INT 33h (mouse) - stub
+        if num == 0x33 {
+            let ax = self.ax;
+            match ax {
+                0x0000 => { self.ax = 0; self.bx = 0; } // no mouse
+                0x0003 => { self.bx = 0; self.cx = 0; self.dx = 0; }
+                _ => { self.ax = 0; }
+            }
+            return;
+        }
+        // INT 60h (Packet Driver)
+        if num == 0x60 {
+            let ah = (self.ax >> 8) as u8;
+            if ah == 0x02 { // access_type: register receiver ES:DI
+                let (ax, _dx, carry) = crate::net::pktdrv::handle_int60(ah, self.bx);
+                unsafe {
+                    for r in crate::net::pktdrv::RECEIVERS.iter_mut() {
+                        if r.active && r.handle == ax { r.es = self.es; r.di = self.di; r.typ = self.dx; break; }
+                    }
+                }
+                self.ax = ax; self.dx = 0; if carry { self.flags |= 1; } else { self.flags &= !1; }
+                return;
+            }
+            if ah == 0x04 { // send_pkt
+                let len = self.cx as usize;
+                let base = ((self.ds as usize) << 4).wrapping_add(self.si as usize) & 0xFFFFF;
+                let mut frame=[0u8;1600];
+                let n = core::cmp::min(len, frame.len());
+                for i in 0..n { frame[i] = mem[(base+i)&0xFFFFF]; }
+                let ok = unsafe { crate::net::pktdrv::send_frame_direct(&frame[..n]).is_ok() };
+                self.ax = 0; if !ok { self.flags |= 1; } else { self.flags &= !1; }
+                return;
+            }
+            if ah == 0x06 { // get_address
+                unsafe {
+                    let base = ((self.es as usize) << 4).wrapping_add(self.di as usize) & 0xFFFFF;
+                    let mac = crate::net::pktdrv::PKT.mac;
+                    for i in 0..6 { mem[(base+i)&0xFFFFF]=mac[i]; }
+                    self.cx = 6;
+                }
+                self.ax = 0; self.flags &= !1;
+                return;
+            }
+            let (ax, dx, carry) = crate::net::pktdrv::handle_int60(ah, self.bx);
+            self.ax = ax; self.dx = dx;
+            if carry { self.flags |= 1; } else { self.flags &= !1; }
+            return;
+        }
+        // INT no soportado: trazar algunos
+        static mut INT_N: u32 = 0;
+        unsafe { if INT_N < 40 { let mut s=SerialPort::com1(); let _=writeln!(s, "[emu86] INT {:02X} AX={:04X} BX={:04X} CX={:04X} DX={:04X}", num, self.ax, self.bx, self.cx, self.dx); INT_N+=1; } }
+    }
+
+    pub fn run(&mut self, mem: &mut [u8; MEM_SIZE], max_steps: usize) {
+        let mut steps = 0usize;
+        while !self.halted && steps < max_steps {
+            steps += 1;
+            let mut seg_override: Option<u16> = None;
+            let mut op = self.fetch8(mem);
+            // Prefixos de segmento / REP
+            loop {
+                match op {
+                    0x26 => { seg_override = Some(self.es); op = self.fetch8(mem); continue; }
+                    0x2E => { seg_override = Some(self.cs); op = self.fetch8(mem); continue; }
+                    0x36 => { seg_override = Some(self.ss); op = self.fetch8(mem); continue; }
+                    0x3E => { seg_override = Some(self.ds); op = self.fetch8(mem); continue; }
+                    0xF2 | 0xF3 => { /* REP/REPNZ ignorado por ahora */ op = self.fetch8(mem); continue; }
+                    _ => break,
+                }
+            }
+            // aplicar override simple: solo para ds por defecto en rm_addr
+            let saved_ds = self.ds;
+            if let Some(s) = seg_override { self.ds = s; }
+            match op {
+                0x90 => {} // NOP
+                0xB0..=0xB7 => { let r=op-0xB0; let v=self.fetch8(mem); self.set_reg8(r,v); } // MOV r8,imm8
+                0xB8..=0xBF => { let r=op-0xB8; let v=self.fetch16(mem); self.set_reg16(r,v); } // MOV r16,imm16
+                0xCD => { let n=self.fetch8(mem); self.do_int(mem,n); }
+                0xC3 => { self.ip = self.pop(mem); } // RET
+                0xC6 => { let modrm=self.fetch8(mem); if ((modrm>>3)&7)==0 { let _=self.rm8_get(mem, modrm); /* eval addr */ let imm=self.fetch8(mem); self.rm8_set(mem,modrm,imm);} else { self.halted=true; } }
+                0xC7 => { let modrm=self.fetch8(mem); if ((modrm>>3)&7)==0 { let _=self.rm16_get(mem,modrm); let imm=self.fetch16(mem); self.rm16_set(mem,modrm,imm);} else { self.halted=true; } }
+                0x88 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg8(reg); self.rm8_set(mem,modrm,v); }
+                0x89 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg16(reg); self.rm16_set(mem,modrm,v); }
+                0x8A => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); self.set_reg8(reg,v); }
+                0x8B => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); self.set_reg16(reg,v); }
+                0x8E => { let modrm=self.fetch8(mem); let sreg=(modrm>>3)&3; let v=self.rm16_get(mem,modrm); self.set_sreg(sreg,v); }
+                0x8C => { let modrm=self.fetch8(mem); let sreg=(modrm>>3)&3; let v=self.get_sreg(sreg); self.rm16_set(mem,modrm,v); }
+                0xE8 => { let rel=self.fetch16(mem) as i16; self.push(mem, self.ip); self.ip = self.ip.wrapping_add(rel as u16); } // CALL rel16
+                0xE9 => { let rel=self.fetch16(mem) as i16; self.ip = self.ip.wrapping_add(rel as u16); } // JMP rel16
+                0xEB => { let rel=self.fetch8(mem) as i8; self.ip = self.ip.wrapping_add(rel as u16); } // JMP rel8
+                0x74 => { let rel=self.fetch8(mem) as i8; if self.zf() { self.ip=self.ip.wrapping_add(rel as u16);} } // JE
+                0x75 => { let rel=self.fetch8(mem) as i8; if !self.zf() { self.ip=self.ip.wrapping_add(rel as u16);} } // JNE
+                0x72 => { let rel=self.fetch8(mem) as i8; if self.cf() { self.ip=self.ip.wrapping_add(rel as u16);} } // JB
+                0x73 => { let rel=self.fetch8(mem) as i8; if !self.cf() { self.ip=self.ip.wrapping_add(rel as u16);} } // JAE
+                0x70 => { let rel=self.fetch8(mem) as i8; /* JO */ if self.flags&0x0800!=0 { self.ip=self.ip.wrapping_add(rel as u16);} }
+                0x71 => { let rel=self.fetch8(mem) as i8; /* JNO */ if self.flags&0x0800==0 { self.ip=self.ip.wrapping_add(rel as u16);} }
+                0x76 => { let rel=self.fetch8(mem) as i8; /* JBE */ if self.cf()||self.zf() { self.ip=self.ip.wrapping_add(rel as u16);} }
+                0x77 => { let rel=self.fetch8(mem) as i8; /* JA */ if !self.cf()&&!self.zf() { self.ip=self.ip.wrapping_add(rel as u16);} }
+                0x78 => { let rel=self.fetch8(mem) as i8; /* JS */ if self.sf() { self.ip=self.ip.wrapping_add(rel as u16);} }
+                0x79 => { let rel=self.fetch8(mem) as i8; /* JNS */ if !self.sf() { self.ip=self.ip.wrapping_add(rel as u16);} }
+                0x7C => { let rel=self.fetch8(mem) as i8; /* JL */ let of=self.flags&0x0800!=0; let sf=self.sf(); if sf!=of { self.ip=self.ip.wrapping_add(rel as u16);} }
+                0x7D => { let rel=self.fetch8(mem) as i8; /* JGE */ let of=self.flags&0x0800!=0; let sf=self.sf(); if sf==of { self.ip=self.ip.wrapping_add(rel as u16);} }
+                0x7E => { let rel=self.fetch8(mem) as i8; /* JLE */ let of=self.flags&0x0800!=0; let sf=self.sf(); if self.zf()||sf!=of { self.ip=self.ip.wrapping_add(rel as u16);} }
+                0x7F => { let rel=self.fetch8(mem) as i8; /* JG */ let of=self.flags&0x0800!=0; let sf=self.sf(); if !self.zf()&&sf==of { self.ip=self.ip.wrapping_add(rel as u16);} }
+                0xE2 => { let rel=self.fetch8(mem) as i8; self.cx=self.cx.wrapping_sub(1); if self.cx!=0 { self.ip=self.ip.wrapping_add(rel as u16);} } // LOOP
+                0xE3 => { let rel=self.fetch8(mem) as i8; if self.cx==0 { self.ip=self.ip.wrapping_add(rel as u16);} } // JCXZ
+                0xC2 => { let imm=self.fetch16(mem); self.ip=self.pop(mem); self.sp=self.sp.wrapping_add(imm); } // RET imm16
+                0x06 => { self.push(mem, self.es); } // PUSH ES
+                0x07 => { self.es = self.pop(mem); } // POP ES
+                0x0E => { self.push(mem, self.cs); } // PUSH CS
+                0x16 => { self.push(mem, self.ss); } // PUSH SS
+                0x17 => { self.ss = self.pop(mem); } // POP SS
+                0x1E => { self.push(mem, self.ds); } // PUSH DS
+                0x1F => { self.ds = self.pop(mem); } // POP DS
+                0x50..=0x57 => { let r=op-0x50; let v=self.get_reg16(r); self.push(mem, v); } // PUSH r16
+                0x58..=0x5F => { let r=op-0x58; let v=self.pop(mem); self.set_reg16(r,v); } // POP r16
+                0x9C => { self.push(mem, self.flags); } // PUSHF
+                0x9D => { self.flags = self.pop(mem); } // POPF
+                0xF8 => { self.flags &= !1; } // CLC
+                0xF9 => { self.flags |= 1; } // STC
+                0xFC => { self.flags &= !0x0400; } // CLD
+                0xFD => { self.flags |= 0x0400; } // STD
+                0xFA => { /* CLI ignore */ }
+                0xFB => { /* STI ignore */ }
+                0xAA => { // STOSB
+                    let addr = ((self.es as usize) << 4) + self.di as usize;
+                    if addr < mem.len() { mem[addr] = self.ax as u8; }
+                    if self.flags & 0x0400 == 0 { self.di=self.di.wrapping_add(1); } else { self.di=self.di.wrapping_sub(1); }
+                }
+                0xAB => { // STOSW
+                    let addr = ((self.es as usize) << 4) + self.di as usize;
+                    if addr+1 < mem.len() { let v=self.ax; mem[addr]=v as u8; mem[addr+1]=(v>>8) as u8; }
+                    if self.flags & 0x0400 == 0 { self.di=self.di.wrapping_add(2); } else { self.di=self.di.wrapping_sub(2); }
+                }
+                0xAC => { // LODSB
+                    let seg = seg_override.unwrap_or(self.ds);
+                    let addr = ((seg as usize) << 4) + self.si as usize;
+                    let v = if addr < mem.len() { mem[addr] } else { 0 };
+                    self.ax = (self.ax & 0xFF00) | v as u16;
+                    if self.flags & 0x0400 == 0 { self.si=self.si.wrapping_add(1); } else { self.si=self.si.wrapping_sub(1); }
+                }
+                0xA4 => { // MOVSB
+                    let src = ((self.ds as usize) << 4) + self.si as usize;
+                    let dst = ((self.es as usize) << 4) + self.di as usize;
+                    let v = if src < mem.len() { mem[src] } else { 0 };
+                    if dst < mem.len() { mem[dst]=v; }
+                    let step = if self.flags & 0x0400 == 0 { 1u16 } else { (-1i16) as u16 };
+                    self.si=self.si.wrapping_add(step); self.di=self.di.wrapping_add(step);
+                }
+                0xA5 => { // MOVSW
+                    let src = ((self.ds as usize) << 4) + self.si as usize;
+                    let dst = ((self.es as usize) << 4) + self.di as usize;
+                    let lo = if src < mem.len() { mem[src] } else { 0 };
+                    let hi = if src+1 < mem.len() { mem[src+1] } else { 0 };
+                    if dst < mem.len() { mem[dst]=lo; }
+                    if dst+1 < mem.len() { mem[dst+1]=hi; }
+                    let step = if self.flags & 0x0400 == 0 { 2u16 } else { (-2i16) as u16 };
+                    self.si=self.si.wrapping_add(step); self.di=self.di.wrapping_add(step);
+                }
+                0xC9 => { self.sp=self.bp; self.bp=self.pop(mem); } // LEAVE
+                0xC8 => { let imm16=self.fetch16(mem); let imm8=self.fetch8(mem); self.push(mem,self.bp); let frame=self.sp; self.bp=frame; self.sp=self.sp.wrapping_sub(imm16); let _=imm8; } // ENTER (simplified)
+                0x3C => { let imm=self.fetch8(mem); let v=(self.ax as u8).wrapping_sub(imm); self.set_zs8(v); self.flags = (self.flags & !1) | if (self.ax as u8) < imm {1} else {0}; } // CMP AL,imm8
+                0x3D => { let imm=self.fetch16(mem); let v=self.ax.wrapping_sub(imm); self.set_zs16(v); self.flags = (self.flags & !1) | if self.ax < imm {1} else {0}; } // CMP AX,imm16
+                0x80 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let a=self.rm8_get(mem,modrm); let imm=self.fetch8(mem);
+                    match reg {
+                        0=>{let (v,c)=a.overflowing_add(imm); self.rm8_set(mem,modrm,v); self.set_zs8(v); self.flags=(self.flags&!1)|c as u16;},
+                        1=>{let v=a|imm; self.rm8_set(mem,modrm,v); self.set_zs8(v);},
+                        4=>{let v=a&imm; self.rm8_set(mem,modrm,v); self.set_zs8(v);},
+                        5=>{let (v,c)=a.overflowing_sub(imm); self.rm8_set(mem,modrm,v); self.set_zs8(v); self.flags=(self.flags&!1)|c as u16;},
+                        6=>{let v=a^imm; self.rm8_set(mem,modrm,v); self.set_zs8(v);},
+                        7=>{let v=a.wrapping_sub(imm); self.set_zs8(v); self.flags=(self.flags&!1)|if a<imm{1}else{0};},
+                        _=>{}
+                    } }
+                0x81 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let a=self.rm16_get(mem,modrm); let imm=self.fetch16(mem);
+                    match reg {
+                        0=>{let v=a.wrapping_add(imm); self.rm16_set(mem,modrm,v); self.set_zs16(v); self.flags=(self.flags&!1)|if a as u32 + imm as u32 > 0xFFFF {1}else{0};},
+                        1=>{let v=a|imm; self.rm16_set(mem,modrm,v); self.set_zs16(v);},
+                        4=>{let v=a&imm; self.rm16_set(mem,modrm,v); self.set_zs16(v);},
+                        5=>{let v=a.wrapping_sub(imm); self.rm16_set(mem,modrm,v); self.set_zs16(v); self.flags=(self.flags&!1)|if a<imm{1}else{0};},
+                        6=>{let v=a^imm; self.rm16_set(mem,modrm,v); self.set_zs16(v);},
+                        7=>{let v=a.wrapping_sub(imm); self.set_zs16(v); self.flags=(self.flags&!1)|if a<imm{1}else{0};},
+                        _=>{}
+                    } }
+                0x83 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let a=self.rm16_get(mem,modrm); let imm=self.fetch8(mem) as i8 as i16 as u16;
+                    match reg {
+                        0=>{let v=a.wrapping_add(imm); self.rm16_set(mem,modrm,v); self.set_zs16(v);},
+                        1=>{let v=a|imm; self.rm16_set(mem,modrm,v); self.set_zs16(v);},
+                        4=>{let v=a&imm; self.rm16_set(mem,modrm,v); self.set_zs16(v);},
+                        5=>{let v=a.wrapping_sub(imm); self.rm16_set(mem,modrm,v); self.set_zs16(v); self.flags=(self.flags&!1)|if a<imm{1}else{0};},
+                        6=>{let v=a^imm; self.rm16_set(mem,modrm,v); self.set_zs16(v);},
+                        7=>{let v=a.wrapping_sub(imm); self.set_zs16(v); self.flags=(self.flags&!1)|if a<imm{1}else{0};},
+                        _=>{}
+                    } }
+                0x40..=0x47 => { let r=op-0x40; let v=self.get_reg16(r).wrapping_add(1); self.set_reg16(r,v); self.set_zs16(v); } // INC r16
+                0x48..=0x4F => { let r=op-0x48; let v=self.get_reg16(r).wrapping_sub(1); self.set_reg16(r,v); self.set_zs16(v); } // DEC r16
+                0x50..=0x57 => { let v=self.get_reg16(op-0x50); self.push(mem,v); } // PUSH r16
+                0x58..=0x5F => { let v=self.pop(mem); self.set_reg16(op-0x58,v); } // POP r16
+                0x1E => self.push(mem, self.ds),
+                0x1F => { self.ds = self.pop(mem); }
+                0x06 => self.push(mem, self.es),
+                0x07 => { self.es = self.pop(mem); }
+                0x0E => self.push(mem, self.cs),
+                0xAA => { self.set_mem(mem, self.es, self.di, (self.ax & 0xFF) as u8); self.di = self.di.wrapping_add(1); } // STOSB
+                0xAC => { let v=self.mem(mem, self.ds, self.si); self.ax=(self.ax&0xFF00)|v as u16; self.si=self.si.wrapping_add(1); } // LODSB
+                0xF4 => { self.halted = true; } // HLT
+                0xFA => {} // CLI (ignored)
+                0xFB => {} // STI (ignored)
+                0xFC => {} // CLD
+                0xFD => {} // STD
+                0xA0 => { let off=self.fetch16(mem); let v=self.mem(mem, self.ds, off); self.ax=(self.ax&0xFF00)|v as u16; }
+                0xA1 => { let off=self.fetch16(mem); self.ax=self.mem16(mem, self.ds, off); }
+                0xA2 => { let off=self.fetch16(mem); self.set_mem(mem,self.ds,off,(self.ax&0xFF) as u8); }
+                0xA3 => { let off=self.fetch16(mem); self.set_mem16(mem,self.ds,off,self.ax); }
+                0xA4 => { let v=self.mem(mem,self.ds,self.si); self.set_mem(mem,self.es,self.di,v); self.si=self.si.wrapping_add(1); self.di=self.di.wrapping_add(1); }
+                0xA5 => { let v=self.mem16(mem,self.ds,self.si); self.set_mem16(mem,self.es,self.di,v); self.si=self.si.wrapping_add(2); self.di=self.di.wrapping_add(2); }
+                0xA6 => { let a=self.mem(mem,self.ds,self.si); let b=self.mem(mem,self.es,self.di); let v=a.wrapping_sub(b); self.set_zs8(v); self.flags=(self.flags&!1)|if a<b{1}else{0}; self.si=self.si.wrapping_add(1); self.di=self.di.wrapping_add(1); }
+                0xAE => { let a=(self.ax&0xFF) as u8; let b=self.mem(mem,self.es,self.di); let v=a.wrapping_sub(b); self.set_zs8(v); self.flags=(self.flags&!1)|if a<b{1}else{0}; self.di=self.di.wrapping_add(1); }
+                0xAF => { let a=self.ax; let b=self.mem16(mem,self.es,self.di); let v=a.wrapping_sub(b); self.set_zs16(v); self.flags=(self.flags&!1)|if a<b{1}else{0}; self.di=self.di.wrapping_add(2); }
+                0x32 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); let a=self.get_reg8(reg); let r=a^v; self.set_reg8(reg,r); self.set_zs8(r); }
+                0x33 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); let a=self.get_reg16(reg); let r=a^v; self.set_reg16(reg,r); self.set_zs16(r); }
+                0x30 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg8(reg); let a=self.rm8_get(mem,modrm); let r=a^v; self.rm8_set(mem,modrm,r); self.set_zs8(r); }
+                0x31 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg16(reg); let a=self.rm16_get(mem,modrm); let r=a^v; self.rm16_set(mem,modrm,r); self.set_zs16(r); }
+                0x02 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); let a=self.get_reg8(reg); let r=a.wrapping_add(v); self.set_reg8(reg,r); self.set_zs8(r); }
+                0x03 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); let a=self.get_reg16(reg); let r=a.wrapping_add(v); self.set_reg16(reg,r); self.set_zs16(r); }
+                0x00 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg8(reg); let a=self.rm8_get(mem,modrm); let r=a.wrapping_add(v); self.rm8_set(mem,modrm,r); self.set_zs8(r); }
+                0x01 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg16(reg); let a=self.rm16_get(mem,modrm); let r=a.wrapping_add(v); self.rm16_set(mem,modrm,r); self.set_zs16(r); }
+                0x2A => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); let a=self.get_reg8(reg); let r=a.wrapping_sub(v); self.set_reg8(reg,r); self.set_zs8(r); self.flags=(self.flags&!1)|if a<v{1}else{0}; }
+                0x2B => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); let a=self.get_reg16(reg); let r=a.wrapping_sub(v); self.set_reg16(reg,r); self.set_zs16(r); self.flags=(self.flags&!1)|if a<v{1}else{0}; }
+                0x28 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg8(reg); let a=self.rm8_get(mem,modrm); let r=a.wrapping_sub(v); self.rm8_set(mem,modrm,r); self.set_zs8(r); self.flags=(self.flags&!1)|if a<v{1}else{0}; }
+                0x29 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg16(reg); let a=self.rm16_get(mem,modrm); let r=a.wrapping_sub(v); self.rm16_set(mem,modrm,r); self.set_zs16(r); self.flags=(self.flags&!1)|if a<v{1}else{0}; }
+                0x38 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg8(reg); let a=self.rm8_get(mem,modrm); let r=a.wrapping_sub(v); self.set_zs8(r); self.flags=(self.flags&!1)|if a<v{1}else{0}; }
+                0x39 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg16(reg); let a=self.rm16_get(mem,modrm); let r=a.wrapping_sub(v); self.set_zs16(r); self.flags=(self.flags&!1)|if a<v{1}else{0}; }
+                0x3A => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); let a=self.get_reg8(reg); let r=a.wrapping_sub(v); self.set_zs8(r); self.flags=(self.flags&!1)|if a<v{1}else{0}; }
+                0x3B => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); let a=self.get_reg16(reg); let r=a.wrapping_sub(v); self.set_zs16(r); self.flags=(self.flags&!1)|if a<v{1}else{0}; }
+                0x20 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg8(reg); let a=self.rm8_get(mem,modrm); let r=a&v; self.rm8_set(mem,modrm,r); self.set_zs8(r); }
+                0x21 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg16(reg); let a=self.rm16_get(mem,modrm); let r=a&v; self.rm16_set(mem,modrm,r); self.set_zs16(r); }
+                0x22 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); let a=self.get_reg8(reg); let r=a&v; self.set_reg8(reg,r); self.set_zs8(r); }
+                0x23 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); let a=self.get_reg16(reg); let r=a&v; self.set_reg16(reg,r); self.set_zs16(r); }
+                0x08 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg8(reg); let a=self.rm8_get(mem,modrm); let r=a|v; self.rm8_set(mem,modrm,r); self.set_zs8(r); }
+                0x09 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg16(reg); let a=self.rm16_get(mem,modrm); let r=a|v; self.rm16_set(mem,modrm,r); self.set_zs16(r); }
+                0x0A => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); let a=self.get_reg8(reg); let r=a|v; self.set_reg8(reg,r); self.set_zs8(r); }
+                0x0B => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); let a=self.get_reg16(reg); let r=a|v; self.set_reg16(reg,r); self.set_zs16(r); }
+                0x84 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg8(reg); let a=self.rm8_get(mem,modrm); let r=a&v; self.set_zs8(r); }
+                0x85 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg16(reg); let a=self.rm16_get(mem,modrm); let r=a&v; self.set_zs16(r); }
+                0xA8 => { let imm=self.fetch8(mem); let r=(self.ax as u8)&imm; self.set_zs8(r); }
+                0xA9 => { let imm=self.fetch16(mem); let r=self.ax&imm; self.set_zs16(r); }
+                0x04 => { let imm=self.fetch8(mem); let a=self.ax as u8; let r=a.wrapping_add(imm); self.ax=(self.ax&0xFF00)|r as u16; self.set_zs8(r); }
+                0x05 => { let imm=self.fetch16(mem); let r=self.ax.wrapping_add(imm); self.ax=r; self.set_zs16(r); }
+                0x2C => { let imm=self.fetch8(mem); let a=self.ax as u8; let r=a.wrapping_sub(imm); self.ax=(self.ax&0xFF00)|r as u16; self.set_zs8(r); self.flags=(self.flags&!1)|if a<imm{1}else{0}; }
+                0x2D => { let imm=self.fetch16(mem); let r=self.ax.wrapping_sub(imm); let a=self.ax; self.ax=r; self.set_zs16(r); self.flags=(self.flags&!1)|if a<imm{1}else{0}; }
+                0x24 => { let imm=self.fetch8(mem); let r=(self.ax as u8)&imm; self.ax=(self.ax&0xFF00)|r as u16; self.set_zs8(r); }
+                0x25 => { let imm=self.fetch16(mem); let r=self.ax&imm; self.ax=r; self.set_zs16(r); }
+                0x0C => { let imm=self.fetch8(mem); let r=(self.ax as u8)|imm; self.ax=(self.ax&0xFF00)|r as u16; self.set_zs8(r); }
+                0x0D => { let imm=self.fetch16(mem); let r=self.ax|imm; self.ax=r; self.set_zs16(r); }
+                0x34 => { let imm=self.fetch8(mem); let r=(self.ax as u8)^imm; self.ax=(self.ax&0xFF00)|r as u16; self.set_zs8(r); }
+                0x35 => { let imm=self.fetch16(mem); let r=self.ax^imm; self.ax=r; self.set_zs16(r); }
+                0x9C => { let f=self.flags; self.push(mem,f); }
+                0x9D => { self.flags=self.pop(mem); }
+                0x9A => { let off=self.fetch16(mem); let seg=self.fetch16(mem); self.push(mem,self.cs); self.push(mem,self.ip); self.cs=seg; self.ip=off; }
+                0xCB => { self.ip=self.pop(mem); self.cs=self.pop(mem); } // RETF
+                0xCA => { let imm=self.fetch16(mem); self.ip=self.pop(mem); self.cs=self.pop(mem); self.sp=self.sp.wrapping_add(imm); }
+                0xC4 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let (seg,off)=self.rm_addr(mem,modrm); let v=self.mem16(mem,seg,off); let s=self.mem16(mem,seg,off.wrapping_add(2)); self.set_reg16(reg,v); self.es=s; }
+                0xC5 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let (seg,off)=self.rm_addr(mem,modrm); let v=self.mem16(mem,seg,off); let s=self.mem16(mem,seg,off.wrapping_add(2)); self.set_reg16(reg,v); self.ds=s; }
+                0x8D => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let (_seg,off)=self.rm_addr(mem,modrm); self.set_reg16(reg,off); }
+                0x99 => { if self.ax & 0x8000 != 0 { self.dx = 0xFFFF; } else { self.dx = 0; } } // CWD
+                0x98 => { let v = (self.ax as u8) as i8 as i16 as u16; self.ax = v; } // CBW
+                0xD0 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let mut v=self.rm8_get(mem,modrm); match op2 { 4=>{let c=v&1; v=v<<1; self.rm8_set(mem,modrm,v); self.set_zs8(v); self.flags=(self.flags&!1)|c as u16;} 5=>{let c=v&1; v=v>>1; self.rm8_set(mem,modrm,v); self.set_zs8(v); self.flags=(self.flags&!1)|c as u16;} 7=>{let c=v>>7; v=(v<<1)|c; self.rm8_set(mem,modrm,v); self.flags=(self.flags&!1)|c as u16;} _=>{} } }
+                0xD1 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let mut v=self.rm16_get(mem,modrm); match op2 { 4=>{let c=(v&1) as u16; v=v<<1; self.rm16_set(mem,modrm,v); self.set_zs16(v); self.flags=(self.flags&!1)|c;} 5=>{let c=(v&1) as u16; v=v>>1; self.rm16_set(mem,modrm,v); self.set_zs16(v); self.flags=(self.flags&!1)|c;} 7=>{let c=(v>>15) as u16; v=(v<<1)|c; self.rm16_set(mem,modrm,v); self.flags=(self.flags&!1)|c;} _=>{} } }
+                0xD2 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=(self.cx&0xFF) as u8; let mut v=self.rm8_get(mem,modrm); for _ in 0..cnt { match op2 {4=>{let c=v&1; v<<=1; self.flags=(self.flags&!1)|c as u16;}5=>{let c=v&1; v>>=1; self.flags=(self.flags&!1)|c as u16;} _=>{} } } self.rm8_set(mem,modrm,v); self.set_zs8(v); }
+                0xD3 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=(self.cx&0xFF) as u8; let mut v=self.rm16_get(mem,modrm); for _ in 0..cnt { match op2 {4=>{let c=(v&0x8000)!=0; v<<=1; self.flags=(self.flags&!1)|(c as u16);}5=>{let c=(v&1)!=0; v>>=1; self.flags=(self.flags&!1)|(c as u16);}7=>{let c=(v>>15)&1; v=(v<<1)|c; self.flags=(self.flags&!1)|c;} _=>{} } } self.rm16_set(mem,modrm,v); self.set_zs16(v); }
+                0xC0 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=self.fetch8(mem); let mut v=self.rm8_get(mem,modrm); for _ in 0..cnt { match op2 {4=>{let c=(v&0x80)!=0; v<<=1; self.flags=(self.flags&!1)|(c as u16);}5=>{let c=(v&1)!=0; v>>=1; self.flags=(self.flags&!1)|(c as u16);} _=>{} } } self.rm8_set(mem,modrm,v); self.set_zs8(v); }
+                0xC1 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=self.fetch8(mem); let mut v=self.rm16_get(mem,modrm); for _ in 0..cnt { match op2 {4=>{let c=(v&0x8000)!=0; v<<=1; self.flags=(self.flags&!1)|(c as u16);}5=>{let c=(v&1)!=0; v>>=1; self.flags=(self.flags&!1)|(c as u16);}7=>{let c=(v>>15)&1; v=(v<<1)|c; self.flags=(self.flags&!1)|c;} _=>{} } } self.rm16_set(mem,modrm,v); self.set_zs16(v); }
+                0xF6 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); match op2 {0=>{let imm=self.fetch8(mem); let r=v&imm; self.set_zs8(r);} 2=>{let r=(!v).wrapping_add(1); self.rm8_set(mem,modrm,r); self.set_zs8(r);} 4=>{let a=self.ax as u8; let r=a.wrapping_mul(v); self.ax=r as u16;} _=>{} } }
+                0xF7 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); match op2 {0=>{let imm=self.fetch16(mem); let r=v&imm; self.set_zs16(r);} 2=>{let r=(!v).wrapping_add(1); self.rm16_set(mem,modrm,r); self.set_zs16(r);} 3=>{let r=(!v).wrapping_add(1); self.rm16_set(mem,modrm,r); self.set_zs16(r);} 4=>{let r=(self.ax as u32)*(v as u32); self.ax=r as u16; self.dx=(r>>16) as u16;} 6=>{if v!=0 { self.ax=self.ax/v; self.dx=self.ax%v; } } _=>{} } }
+                0xFE => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); match op2 {0=>{let r=v.wrapping_add(1); self.rm8_set(mem,modrm,r); self.set_zs8(r);}1=>{let r=v.wrapping_sub(1); self.rm8_set(mem,modrm,r); self.set_zs8(r);} _=>{} } }
+                0xFF => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); match op2 {0=>{let r=v.wrapping_add(1); self.rm16_set(mem,modrm,r); self.set_zs16(r);}1=>{let r=v.wrapping_sub(1); self.rm16_set(mem,modrm,r); self.set_zs16(r);}2=>{self.push(mem,self.ip); self.ip=v;}4=>{self.ip=v;}6=>{self.push(mem,v);} _=>{} } }
+                _ => {
+                    static mut OP_N: u32 = 0;
+                    unsafe { if OP_N < 30 { let mut s=SerialPort::com1(); let _=writeln!(s, "[emu86] OP {:02X} no soportado en CS:IP={:04X}:{:04X}", op, self.cs, self.ip.wrapping_sub(1)); OP_N+=1; } }
+                    self.halted = true;
+                }
+            }
+            self.ds = saved_ds;
+        }
+    }
+}
+
+static mut EMU_MEM: [u8; MEM_SIZE] = [0; MEM_SIZE];
+
+/// Carga y ejecuta una imagen MZ .EXE.
+pub fn run_exe(image: &[u8]) -> bool {
+    if image.len() < 0x1C { return false; }
+    let sig = u16::from_le_bytes([image[0], image[1]]);
+    if sig != 0x5A4D && sig != 0x4D5A { return false; }
+    let pages = u16::from_le_bytes([image[4], image[5]]) as usize;
+    let bytes_last = u16::from_le_bytes([image[2], image[3]]) as usize;
+    let reloc_count = u16::from_le_bytes([image[6], image[7]]) as usize;
+    let header_paras = u16::from_le_bytes([image[8], image[9]]) as usize;
+    let ss_init = u16::from_le_bytes([image[0x0E], image[0x0F]]);
+    let sp_init = u16::from_le_bytes([image[0x10], image[0x11]]);
+    let ip_init = u16::from_le_bytes([image[0x14], image[0x15]]);
+    let cs_init = u16::from_le_bytes([image[0x16], image[0x17]]);
+    let reloc_off = u16::from_le_bytes([image[0x18], image[0x19]]) as usize;
+
+    let mut file_size = pages * 512;
+    if bytes_last != 0 { file_size = file_size.saturating_sub(512).saturating_add(bytes_last); }
+    if file_size > image.len() { file_size = image.len(); }
+    let header_size = header_paras * 16;
+    if header_size > file_size { return false; }
+
+    let load_seg: u16 = 0x1000; // segmento de carga fijo dentro de nuestro espacio 64K (simplificado)
+    let load_addr = (load_seg as usize) << 4;
+    let prog = &image[header_size..file_size];
+    if load_addr + prog.len() >= MEM_SIZE { return false; }
+
+    unsafe {
+        let mem = &mut *core::ptr::addr_of_mut!(EMU_MEM);
+        for b in mem.iter_mut() { *b = 0; }
+        mem[load_addr..load_addr+prog.len()].copy_from_slice(prog);
+
+        // Reubicaciones
+        for i in 0..reloc_count {
+            let off = reloc_off + i * 4;
+            if off + 4 > image.len() { break; }
+            let r_off = u16::from_le_bytes([image[off], image[off+1]]) as usize;
+            let r_seg = u16::from_le_bytes([image[off+2], image[off+3]]) as usize;
+            let phys = ((r_seg << 4) + r_off + load_addr) & 0xFFFFF;
+            if phys + 2 > MEM_SIZE { continue; }
+            let val = u16::from_le_bytes([mem[phys], mem[phys+1]]);
+            let patched = val.wrapping_add(load_seg);
+            mem[phys] = patched as u8;
+            mem[phys+1] = (patched >> 8) as u8;
+        }
+
+        // PSP minimo en segmento anterior (simplificado)
+        let psp_seg = load_seg.wrapping_sub(0x10);
+        let psp = ((psp_seg as usize) << 4) & 0xFFFFF;
+        mem[psp] = 0xCD; mem[psp+1] = 0x20;
+        mem[psp + 0x80] = 0; mem[psp + 0x81] = 0x0D; // cmd tail vacio
+        mem[psp + 0x2C] = 0; mem[psp + 0x2D] = 0; // env seg
+
+        let mut cpu = Cpu8086::new();
+        cpu.cs = load_seg.wrapping_add(cs_init);
+        cpu.ip = ip_init;
+        cpu.ss = load_seg.wrapping_add(ss_init);
+        cpu.sp = sp_init;
+        cpu.ds = psp_seg;
+        cpu.es = psp_seg;
+        cpu.run(mem, 500_000);
+    }
+    true
+}
+
+/// Ejecuta imagen DOS detectando COM o EXE MZ.
+pub fn run_dos_image(image: &[u8]) -> bool {
+    if image.len() >= 2 {
+        let sig = u16::from_le_bytes([image[0], image[1]]);
+        if sig == 0x5A4D || sig == 0x4D5A { return run_exe(image); }
+    }
+    run_com(image)
+}
+
+/// Ejecuta una imagen .COM (cargada en offset 0x100) y devuelve cuando termina.
+pub fn run_com(image: &[u8]) -> bool {
+    unsafe {
+        let mem = &mut *core::ptr::addr_of_mut!(EMU_MEM);
+        for b in mem.iter_mut() { *b = 0; }
+        let len = core::cmp::min(image.len(), MEM_SIZE - 0x100);
+        mem[0x100..0x100+len].copy_from_slice(&image[..len]);
+        // PSP minimo en 0x0000 (para .COM simples)
+        mem[0] = 0xCD; mem[1] = 0x20; // INT 20h
+        mem[0x80] = 0; mem[0x81] = 0x0D;
+        let mut cpu = Cpu8086::new();
+        cpu.cs=0; cpu.ds=0; cpu.es=0; cpu.ss=0; cpu.sp=0xFFFE;
+        cpu.run(mem, 200_000);
+    }
+    true
+}

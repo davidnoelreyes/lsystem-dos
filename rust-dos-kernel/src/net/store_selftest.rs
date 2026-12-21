@@ -1,0 +1,134 @@
+//! Selftest App Store: descarga catalogo + paquete ZIP y lo instala en VFS.
+use core::fmt::Write;
+
+pub fn run() {
+    let mut s = crate::arch::serial::SerialPort::com1();
+    // Solo si hay e1000
+    let has = unsafe { crate::net::e1000::global_mut().is_some() };
+    if !has { let _ = writeln!(s, "[INFO] App Store: sin NIC e1000, omitido"); return; }
+
+    // Descargar catalog.json desde 10.0.2.2:18081 (hostfwd) o 8080
+    let mut buf = [0u8; 8192];
+    let mut got = None;
+    for port in [18081u16, 8080u16] {
+        if let Some(n) = super::http::http_get([10,0,2,2], port, "/catalog.json", &mut buf) {
+            if n > 10 { got = Some((n, port)); break; }
+        }
+    }
+    let (catalog_n, port, http_catalog) = match got {
+        Some((n,p)) => (n,p,true),
+        None => {
+            // fallback local
+            let mut tmp=[0u8;8192];
+            let n = crate::dos::read_file_cwd(b"CATALOG.JSO", &mut tmp).ok().or_else(|| crate::dos::read_file_cwd(b"STORE.CFG",&mut tmp).ok()).unwrap_or(0);
+            if n>0 { let _=writeln!(s,"[INFO] App Store: catalogo local (fallback)"); }
+            (0u16 as usize, 18081u16, false)
+        }
+    };
+    if http_catalog {
+        let _ = writeln!(s, "[OK] App Store Repo: catalog.json descargado desde 10.0.2.2:8080 ({} bytes, port {})", catalog_n, port);
+    } else {
+        let _ = writeln!(s, "[WARN] App Store: no se pudo descargar catalog.json por HTTP");
+    }
+
+    // Parsear primera download_url simple (búsqueda de "download_url":"...")
+    let mut url = [0u8;128]; let mut url_len=0usize;
+    if http_catalog {
+        let body = &buf[..catalog_n];
+        if let Some(pos) = find_bytes(body, b"\"download_url\": \"") {
+            let start = pos + b"\"download_url\": \"".len();
+            let mut i=start; while i<body.len() && body[i]!=b'"' && url_len<url.len(){ url[url_len]=body[i]; url_len+=1; i+=1; }
+        }
+    }
+    if url_len == 0 { let def=b"/packages/links2-2.30.zip"; url[..def.len()].copy_from_slice(def); url_len=def.len(); }
+
+    // Descargar ZIP
+    let mut zip = [0u8; 16384];
+    let url_s = core::str::from_utf8(&url[..url_len]).unwrap_or("/packages/links2-2.30.zip");
+    let mut zn = 0usize;
+    if http_catalog {
+        if let Some(n) = super::http::http_get([10,0,2,2], port, url_s, &mut zip) {
+            if n > 30 { zn = n; let _ = writeln!(s, "[OK] App Store: paquete ZIP descargado ({} bytes)", zn); }
+        }
+    }
+    if zn == 0 {
+        // fallback: zip pre-cargado en FAT
+        if let Ok(n) = crate::dos::read_file_cwd(b"LINKS2.ZIP", &mut zip) {
+            zn = n; let _ = writeln!(s, "[INFO] App Store: paquete ZIP local (fallback, {} bytes)", zn);
+        }
+    }
+    if zn == 0 { let _ = writeln!(s, "[WARN] App Store: no se pudo obtener paquete ZIP"); return; }
+
+    // Extraer ZIP (STORE) a C:\APPS\STORE
+    let _ = crate::dos::mkdir_cwd(b"APPS");
+    let _ = crate::dos::chdir_simple(b"APPS");
+    let _ = crate::dos::mkdir_cwd(b"STORE");
+    let _ = crate::dos::chdir_simple(b"STORE");
+    let files = extract_zip_store(&zip[..zn]);
+    let _ = crate::dos::chdir_simple(b"\\");
+    if files > 0 {
+        // crear acceso directo
+        let _ = crate::dos::write_text_cwd(b"STORE.LNK", b"C:\\APPS\\STORE\\README.TXT\r\n");
+        let _ = writeln!(s, "[OK] App Store Install: paquete .ZIP extraido e instalado en VFS con acceso directo ({} archivos)", files);
+    } else {
+        let _ = writeln!(s, "[WARN] App Store: no se pudieron extraer archivos del ZIP");
+    }
+}
+
+fn find_bytes(hay:&[u8], needle:&[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len()<needle.len() { return None; }
+    for i in 0..=hay.len()-needle.len() { if &hay[i..i+needle.len()]==needle { return Some(i); } }
+    None
+}
+
+fn le16(b:&[u8],o:usize)->u16{ u16::from_le_bytes([b[o],b[o+1]]) }
+fn le32(b:&[u8],o:usize)->u32{ u32::from_le_bytes([b[o],b[o+1],b[o+2],b[o+3]]) }
+
+pub fn extract_zip_bytes_to_cwd(zip:&[u8]) -> usize { extract_zip_store(zip) }
+
+fn extract_zip_store(zip:&[u8]) -> usize {
+    let mut i=0usize; let mut count=0usize;
+    while i+30 <= zip.len() {
+        let sig = le32(zip,i);
+        if sig == 0x04034B50 { // local file header
+            let method = le16(zip,i+8);
+            let comp = le32(zip,i+18) as usize;
+            let uncomp = le32(zip,i+22) as usize;
+            let name_len = le16(zip,i+26) as usize;
+            let extra_len = le16(zip,i+28) as usize;
+            let name_off = i+30;
+            let data_off = name_off + name_len + extra_len;
+            if data_off + comp > zip.len() || name_off+name_len > zip.len() { break; }
+            let name = &zip[name_off..name_off+name_len];
+            // skip dirs
+            if !(name.last()==Some(&b'/')) {
+                if method == 0 && comp == uncomp {
+                    // write file (flatten path to 8.3-ish simple name)
+                    let mut out_name = [b'_'; 11];
+                    // take basename
+                    let mut base = name;
+                    if let Some(pos) = name.iter().rposition(|&c| c==b'/' ) { base = &name[pos+1..]; }
+                    let mut bi=0; let mut exti=0; let mut in_ext=false;
+                    let mut ext=[b' ';3];
+                    for &c in base.iter().take(32) {
+                        let c = if c>=b'a'&&c<=b'z' { c-32 } else { c };
+                        if c==b'.' { in_ext=true; exti=0; continue; }
+                        if !in_ext { if bi<8 && ((c>=b'A'&&c<=b'Z')||(c>=b'0'&&c<=b'9')||c==b'_') { out_name[bi]=c; bi+=1; } }
+                        else { if exti<3 && ((c>=b'A'&&c<=b'Z')||(c>=b'0'&&c<=b'9')) { ext[exti]=c; exti+=1; } }
+                    }
+                    out_name[8..11].copy_from_slice(&ext);
+                    if bi==0 { out_name[0]=b'F'; out_name[1]=b'I'; out_name[2]=b'L'; out_name[3]=b'E'; }
+                    let data = &zip[data_off..data_off+comp];
+                    let _ = crate::dos::write_text_cwd(&out_name, data);
+                    count += 1;
+                }
+                // method != 0 (DEFLATE) not supported in this minimal extractor
+            }
+            i = data_off + comp;
+        } else {
+            // central dir or end
+            break;
+        }
+    }
+    count
+}

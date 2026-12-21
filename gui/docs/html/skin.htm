@@ -1,0 +1,54 @@
+<html>
+<head>
+<title>oZone :: Skinning engine</title>
+</head>
+<body>
+
+<p>
+	<font face="verdana" size="5"><b>Skinning engine</b></font>
+	<br>
+</p>
+
+<font face="verdana" size="3"><b>I. Skinning system</b></font><br>
+<font face="verdana" size="1">
+	oZone implements a dynamic loading skinning engine, which allows you to
+	skin any item or widget which implements the support of skinning. All standard
+	widget in the GUI package have been created with maximum skinning support in mind.
+	This enables you to skin any on-screen widget and give oZone a fully new user interface.
+</font>
+<br><br>
+
+<font face="verdana" size="3"><b>II. Overview</b></font><br>
+<font face="verdana" size="1">
+	Here is a brief description how the skinning system works:
+	<br>
+	<br>
+	<center><img src="images/skin.png"></center>
+	<br>
+	<ul>
+		<li> Skin file is loaded by skinning system during startup
+		<li> Each skin item is dynamicaly loaded from the skin file and added to the skin items list
+		<li> When a widget wants a specific skin it calls the drawing function with the items name
+	</ul>
+</font>
+<br><br>
+
+<font face="verdana" size="3"><b>III. Skin item drawing</b></font><br>
+<font face="verdana" size="1">
+	The skinning engine splits the skin item image into 5 parts. This is
+	needed for correct streching of the image over the area. You have to specify
+	an offset from each side of the image in the skin definition file.
+	<br>
+	Here is how it works:
+	<center><img src="images/skin2.png"></center>
+	<br>
+</font>
+<br><br>
+
+<p>
+	<hr>
+	<font face="verdana" size="1">(c) Copyright 2003,2004 Point Mad, Lukas Lipka. All rights reserved.</font>
+</p>
+
+</body>
+</html>

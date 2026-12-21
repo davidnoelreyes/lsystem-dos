@@ -1,0 +1,14 @@
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "linker=rust-lld",
+    "-C", "link-arg=-Tlinker.ld",
+    "-C", "link-arg=boot/boot.o",
+    "-C", "link-arg=dos/int21.o",
+    "-C", "link-arg=isr.o",
+    "-C", "link-arg=--gc-sections",
+    "-C", "relocation-model=static",
+    "-C", "panic=abort",
+]
