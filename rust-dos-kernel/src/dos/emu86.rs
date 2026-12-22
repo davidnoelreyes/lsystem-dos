@@ -29,13 +29,14 @@ pub struct Cpu8086 {
     pub halted: bool,
     pub fault: bool,
     addr_cache: Option<(u8,u16,u16)>,
+    rep_next: Option<u8>,
 }
 
 impl Cpu8086 {
     pub fn new() -> Self {
         Self {
             ax: 0, bx: 0, cx: 0, dx: 0, si: 0, di: 0, bp: 0, sp: 0xFFFE,
-            ip: 0x100, cs: 0, ds: 0, es: 0, ss: 0, flags: 0x0002, halted: false, fault: false, addr_cache: None,
+            ip: 0x100, cs: 0, ds: 0, es: 0, ss: 0, flags: 0x0002, halted: false, fault: false, addr_cache: None, rep_next: None,
         }
     }
 
@@ -159,7 +160,7 @@ impl Cpu8086 {
         unsafe {
             static mut TRAZA_ON: bool = false;
             static mut TRAZA_N: u32 = 0;
-            if !TRAZA_ON && crate::boot::cmdline_has(b"exetrace=1") { TRAZA_ON = true; }
+            if !TRAZA_ON && exetrace_on() { TRAZA_ON = true; }
             if TRAZA_ON && TRAZA_N < 400 && matches!(num, 0x10|0x13|0x20|0x21) {
                 TRAZA_N += 1;
                 let mut s = SerialPort::com1();
@@ -204,6 +205,12 @@ impl Cpu8086 {
             let ah = (self.ax >> 8) as u8;
             if ah == 0x4C || ah == 0x00 { self.halted = true; return; }
             int21::dispatch(&mut regs);
+            if ah == 0x4A && !regs.carry() {
+                // PSP:02h = nuevo tope tras resize (ES + BX)
+                let top = self.es.wrapping_add(self.bx);
+                let psp = ((self.es as usize) << 4) & 0xFFFFF;
+                mem[psp + 0x02] = top as u8; mem[psp + 0x03] = (top >> 8) as u8;
+            }
             if ah == 0x25 && !regs.carry() {
                 // espejo de AH=25h en la IVT de la memoria emulada
                 let v = (self.ax & 0xFF) as usize * 4;
@@ -424,7 +431,16 @@ impl Cpu8086 {
             steps += 1;
             let mut seg_override: Option<u16> = None;
             self.addr_cache = None;
+            if self.cs != 0 && exetrace_on() {
+                unsafe {
+                    let r = &mut RING[RING_N & 511];
+                    r[0]=self.cs; r[1]=self.ip; r[2]=self.ax; r[3]=self.bx; r[4]=self.cx; r[5]=self.dx;
+                    r[6]=self.si; r[7]=self.di; r[8]=self.bp; r[9]=self.sp; r[10]=self.ds; r[11]=self.es; r[12]=self.ss;
+                    RING_N += 1;
+                }
+            }
             let mut op = self.fetch8(mem);
+            let mut rep: Option<u8> = self.rep_next.take();
             // Prefixos de segmento / REP
             loop {
                 match op {
@@ -432,10 +448,13 @@ impl Cpu8086 {
                     0x2E => { seg_override = Some(self.cs); op = self.fetch8(mem); continue; }
                     0x36 => { seg_override = Some(self.ss); op = self.fetch8(mem); continue; }
                     0x3E => { seg_override = Some(self.ds); op = self.fetch8(mem); continue; }
-                    0xF2 | 0xF3 => { /* REP/REPNZ ignorado por ahora */ op = self.fetch8(mem); continue; }
+                    0xF2 | 0xF3 => { rep = Some(op); op = self.fetch8(mem); continue; }
                     _ => break,
                 }
             }
+            // REP con CX=0 no ejecuta la operacion de cadena
+            if rep.is_some() && self.cx == 0 && matches!(op, 0xA4|0xA5|0xA6|0xA7|0xAA|0xAB|0xAC|0xAD|0xAE|0xAF) { continue; }
+            let op_ip = self.ip.wrapping_sub(1);
             // aplicar override simple: solo para ds por defecto en rm_addr
             let saved_ds = self.ds;
             if let Some(s) = seg_override { self.ds = s; }
@@ -691,16 +710,41 @@ impl Cpu8086 {
                     self.halted = true;
                 }
             }
+            // REP: repetir la operacion de cadena mientras CX!=0 (y ZF segun REPE/REPNE)
+            if let Some(rp) = rep {
+                if matches!(op, 0xA4|0xA5|0xA6|0xA7|0xAA|0xAB|0xAC|0xAD|0xAE|0xAF) {
+                    self.cx = self.cx.wrapping_sub(1);
+                    let cmpz = matches!(op, 0xA6|0xA7|0xAE|0xAF);
+                    let cont = if !cmpz { true } else if rp == 0xF3 { self.zf() } else { !self.zf() };
+                    if self.cx != 0 && cont { self.ip = op_ip; self.rep_next = Some(rp); }
+                }
+            }
             // solo deshacer el override de segmento, no los cambios reales de DS
             if seg_override.is_some() { self.ds = saved_ds; }
         }
         if !self.halted && steps >= max_steps {
             unsafe { let mut s=SerialPort::com1(); let _=writeln!(s, "[emu86] limite de pasos CS:IP={:04X}:{:04X} DS={:04X}", self.cs, self.ip, self.ds); }
         }
+        if exetrace_on() && self.halted {
+            unsafe {
+                let mut s = SerialPort::com1();
+                let n = RING_N;
+                let start = if n > 512 { n - 512 } else { 0 };
+                for k in start..n {
+                    let r = &RING[k & 511];
+                    let _ = writeln!(s, "RG {:04X}:{:04X} AX={:04X} BX={:04X} CX={:04X} DX={:04X} SI={:04X} DI={:04X} BP={:04X} SP={:04X} DS={:04X} ES={:04X} SS={:04X}",
+                        r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9],r[10],r[11],r[12]);
+                }
+            }
+        }
     }
 }
 
 static mut EMU_MEM: [u8; MEM_SIZE] = [0; MEM_SIZE];
+static mut EXETRACE: u8 = 0; // 0 sin inicializar, 1 off, 2 on
+fn exetrace_on() -> bool { unsafe { if EXETRACE == 0 { EXETRACE = if crate::boot::cmdline_has(b"exetrace=1") { 2 } else { 1 }; } EXETRACE == 2 } }
+static mut RING: [[u16;13]; 512] = [[0;13]; 512];
+static mut RING_N: usize = 0;
 static mut TEXT_ROW: usize = 0;
 static mut TEXT_COL: usize = 0;
 
@@ -802,6 +846,15 @@ pub fn run_exe(image: &[u8]) -> bool {
         // PSP:0Ah (direccion de terminacion, INT 22h) -> PSP:0 (INT 20h)
         mem[psp + 0x0A] = 0; mem[psp + 0x0B] = 0;
         mem[psp + 0x0C] = psp_seg as u8; mem[psp + 0x0D] = (psp_seg >> 8) as u8;
+        // PSP:02h top of memory (segmento), PSP:16h padre, PSP:18h JFT, PSP:2Ch entorno,
+        // PSP:50h stub "CALL FAR DOS" = INT 21h ; RETF
+        mem[psp + 0x02] = 0xFF; mem[psp + 0x03] = 0x9F; // 0x9FFF
+        mem[psp + 0x16] = psp_seg as u8; mem[psp + 0x17] = (psp_seg >> 8) as u8;
+        mem[psp + 0x18] = 0; mem[psp + 0x19] = 1; mem[psp + 0x1A] = 2;
+        let env_seg = psp_seg.wrapping_sub(0x10);
+        mem[((env_seg as usize) << 4) & 0xFFFFF] = 0; // entorno vacio (termina en 0)
+        mem[psp + 0x2C] = env_seg as u8; mem[psp + 0x2D] = (env_seg >> 8) as u8;
+        mem[psp + 0x50] = 0xCD; mem[psp + 0x51] = 0x21; mem[psp + 0x52] = 0xCB;
 
         let mut cpu = Cpu8086::new();
         cpu.cs = load_seg.wrapping_add(cs_init);
@@ -811,7 +864,7 @@ pub fn run_exe(image: &[u8]) -> bool {
         cpu.ds = psp_seg;
         cpu.es = psp_seg;
         cpu.run(mem, 500_000);
-        if crate::boot::cmdline_has(b"exetrace=1") {
+        if exetrace_on() {
             let mut s=SerialPort::com1();
             let _=writeln!(s, "[EXETR] fin CS:IP={:04X}:{:04X} AX={:04X} halted={} fault={}", cpu.cs, cpu.ip, cpu.ax, cpu.halted, cpu.fault);
         }
