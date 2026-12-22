@@ -31,7 +31,8 @@ static mut THEME_ACCENT: u32 = 0xFF0078D4;
 static mut THEME_BG: u32 = 0xFFF3F4F8;
 static mut THEME_FG: u32 = 0xFF202020;
 static mut STORE_PROGRESS: u32 = 0;
-static mut ICONS: [(i32,i32);6] = [(24,24),(24,96),(24,168),(24,240),(24,312),(24,384)];
+static mut ICONS: [(i32,i32);9] = [(24,24),(24,96),(24,168),(24,240),(24,312),(24,384),(24,520),(120,520),(216,520)];
+static FILE_ICONS: [&str;3] = ["HELLO.COM","VERDOS.COM","MZDEMO.EXE"];
 static mut DRAG_ICON: Option<(usize,i32,i32)> = None;
 static mut LAST_DESK_CLICK: Option<(i32,i32,u32)> = None;
 static mut CUR_X: i32 = 512; static mut CUR_Y: i32 = 384;
@@ -98,6 +99,40 @@ fn open_fs_item(st:&mut FsState, term:&mut TermState, ed:&mut EditorState, idx:u
     }
 }
 
+fn run_dos_file(name:&str, term:&mut TermState){
+    static mut PROG_BUF: [u8; 512*1024] = [0; 512*1024];
+    let nm = name.trim().to_ascii_uppercase();
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(PROG_BUF) };
+    match crate::dos::int21::read_file_cwd(nm.as_bytes(), buf) {
+        Ok(n) if n>0 => {
+            term.lines.push(format!("C:\\> {}", nm));
+            term.lines.push(format!("[exec] {} ({} bytes) emu8086", nm, n));
+            { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] {} ({} bytes) emu8086\n", nm, n); }
+            crate::dos::gui_capture_start();
+            let ok = crate::dos::emu86::run_dos_image(&buf[..n]);
+            let mut out=[0u8;2048];
+            let m = crate::dos::gui_capture_take(&mut out);
+            if m>0 {
+                let txt = core::str::from_utf8(&out[..m]).unwrap_or("");
+                for l in txt.lines() { term.lines.push(String::from(l)); }
+                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] out: {}\n", txt.trim_end()); }
+            }
+            // volcar pantalla de texto 80x25 (programas que escriben en 0xB8000 o INT 10h)
+            let mut scr=[0u8;4096];
+            let sn = crate::dos::emu86::take_text_screen(&mut scr);
+            if sn>0 {
+                let txt = core::str::from_utf8(&scr[..sn]).unwrap_or("");
+                for l in txt.lines().take(25) { term.lines.push(String::from(l)); }
+                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] screen:\n{}-end-\n", txt); }
+            }
+            if !ok { term.lines.push(String::from("[exec] no termino normalmente (opcode no soportado o limite de pasos)")); }
+        }
+        Ok(_) => { term.lines.push(format!("{}: archivo vacio", nm)); }
+        Err(_) => { term.lines.push(format!("{}: no se pudo leer (no existe o excede 512KB de emu8086)", nm)); }
+    }
+    if term.lines.len()>200 { let d=term.lines.len()-200; term.lines.drain(0..d); }
+}
+
 fn run_cmd(line:&str, term:&mut TermState, fs:&mut FsState){
     term.lines.push(format!("C:\\> {}", line));
     let up = line.trim().to_ascii_uppercase();
@@ -117,11 +152,17 @@ fn run_cmd(line:&str, term:&mut TermState, fs:&mut FsState){
         }
         "" => {}
         _ => {
-            let mut env = crate::dos::freecom::env::Env::new();
-            let mut io = crate::dos::freecom::cmds::Io::new();
-            let rc = crate::dos::freecom::shell::run_line(line, &mut env, &mut io);
-            if !io.out.is_empty() { for l in io.out.lines().take(40) { term.lines.push(String::from(l)); } }
-            else { term.lines.push(format!("Comando/error rc={}", rc)); }
+            let first = line.trim().split_whitespace().next().unwrap_or("");
+            let fu = first.to_ascii_uppercase();
+            if fu.ends_with(".COM") || fu.ends_with(".EXE") {
+                run_dos_file(first, term);
+            } else {
+                let mut env = crate::dos::freecom::env::Env::new();
+                let mut io = crate::dos::freecom::cmds::Io::new();
+                let rc = crate::dos::freecom::shell::run_line(line, &mut env, &mut io);
+                if !io.out.is_empty() { for l in io.out.lines().take(40) { term.lines.push(String::from(l)); } }
+                else { term.lines.push(format!("Comando/error rc={}", rc)); }
+            }
         }
     }
     if term.lines.len()>200 { let d=term.lines.len()-200; term.lines.drain(0..d); }
@@ -196,8 +237,8 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
     let theme = ozd::DesktopTheme::ozone_phoenix();
     ozd::draw_wallpaper(buf, &theme);
     // desktop icons (movibles)
-    let names = ["Term","Files","Store","Config","Hermes","Webamp"];
-    for i in 0..6 { let (ix,iy)=unsafe{ICONS[i]}; ozd::draw_icon(buf, ix, iy, false); draw_text_ascii(buf, ix-4, iy+42, names[i], rgb(0xFF,0xFF,0xFF)); }
+    let names = ["Term","Files","Store","Config","Hermes","Webamp","HELLO.COM","VERDOS.COM","MZDEMO.EXE"];
+    for i in 0..9 { let (ix,iy)=unsafe{ICONS[i]}; ozd::draw_icon(buf, ix, iy, false); draw_text_ascii(buf, ix-4, iy+42, names[i], rgb(0xFF,0xFF,0xFF)); }
 
     let labels = ["Terminal","Explorer","Store","Config","Hermes","Webamp"];
     let mut active: [&str;6] = ["";6]; let mut an=0usize;
@@ -414,13 +455,15 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                     if hit.is_none() {
                         // desktop icons (mover / doble click para abrir)
                         let mut icon_hit: Option<usize> = None;
-                        for ii in 0..6usize { let (ix,iy)=unsafe{ICONS[ii]}; if mx>=ix && mx<=ix+48 && my>=iy && my<=iy+56 { icon_hit=Some(ii); break; } }
+                        for ii in 0..9usize { let (ix,iy)=unsafe{ICONS[ii]}; if mx>=ix && mx<=ix+48 && my>=iy && my<=iy+56 { icon_hit=Some(ii); break; } }
                         if let Some(ii)=icon_hit {
                             let now = pit::ticks() as u32;
                             let dbl = match unsafe{LAST_DESK_CLICK} { Some((lx,ly,lt)) => (lx-mx).abs()<6 && (ly-my).abs()<6 && now.wrapping_sub(lt)<60 && unsafe{DRAG_ICON.is_none()}, None=>false };
                             unsafe{ LAST_DESK_CLICK = Some((mx,my,now)); DRAG_ICON = Some((ii, mx-ICONS[ii].0, my-ICONS[ii].1)); }
                             if dbl {
-                                unsafe{ WINS[ii].visible=true; bring_front(ii); if ii==1 { ls_into(&mut fs); } DRAG_ICON=None; }
+                                if ii<6 { unsafe{ WINS[ii].visible=true; bring_front(ii); if ii==1 { ls_into(&mut fs); } } }
+                                else { unsafe{ WINS[0].visible=true; bring_front(0); } run_dos_file(FILE_ICONS[ii-6], &mut term); }
+                                unsafe{ DRAG_ICON=None; }
                             }
                         } else {
                             // doble click en escritorio vacio: crear archivo
@@ -587,7 +630,7 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                     if let Some(b)=b { if term.input.len()<120 { term.input.push(b as char); } }
                 }
                 let tl = term.input.trim().to_ascii_lowercase();
-                let is_enter = matches!(sc, 0x1C|0x5A|0x9C|0x93|0x97|0xA0|0x1E);
+                let is_enter = matches!(sc, 0x1C|0x5A);
                 if is_enter && (tl=="ver" || tl=="dir") {
                     let cmd = if tl=="dir" { "DIR" } else { "VER" };
                     let mut sp=SerialPort::com1(); let _=write!(sp, "[TERM] CMD: {} -> ejecucion en L-SYSTEM Shell\n", cmd.to_ascii_lowercase());

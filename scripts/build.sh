@@ -32,6 +32,11 @@ test -f "$KERNEL"
 ls -l "$KERNEL"
 
 echo "==> [2/4] Creando imagen FAT${FAT_KIND} de ${FAT_MB} MiB (build/fat.img)"
+# Apps DOS de ejemplo: ensamblar desde fuente real si hay nasm (si no, se usan los .COM ya compilados)
+if command -v nasm >/dev/null 2>&1; then
+    for a in HELLO VERDOS CAT; do nasm -f bin -o "apps/dos-src/$a.COM" "apps/dos-src/$a.ASM"; done
+    nasm -f bin -o /tmp/mzdemo.bin apps/dos-src/MZDEMO.ASM && python3 apps/dos-src/make_exe.py /tmp/mzdemo.bin apps/dos-src/MZDEMO.EXE >/dev/null
+fi
 rm -rf build/fat.img build/fat_root
 # Contenido de ejemplo del disco DOS (nombres 8.3 + nombres largos VFAT)
 mkdir -p build/fat_root/SYSTEM build/fat_root/APPS build/fat_root/DOCS
@@ -40,10 +45,12 @@ printf 'rust-dos-kernel - Hito 1\r\n=======================\r\n\r\nEste volumen 
 printf 'Archivo de notas del sistema.\r\nLinea 2: FAT12 / FAT16 / FAT32.\r\n' > build/fat_root/DOCS/NOTES.TXT
 printf 'Documento con nombre largo VFAT para probar el parser LFN.\r\n' > "build/fat_root/DOCS/Guia de inicio rapido.txt"
 printf 'SYSTEM\r\n' > build/fat_root/SYSTEM/CONFIG.SYS
-printf 'KERNEL-SYS-PLACEHOLDER\r\n' > build/fat_root/SYSTEM/FDOSKRNL.SYS
 printf 'DEVICE=HIMEM.SYS\r\nFILES=40\r\nBUFFERS=20\r\n' > build/fat_root/SYSTEM/CONFIG.BAK
 printf 'Aplicacion de ejemplo (se ejecutara en hitos posteriores).\r\n' > build/fat_root/APPS/DEMO.TXT
-printf 'Programa COM de ejemplo: no ejecutable en el Hito 1.\r\n' > build/fat_root/APPS/HELLO.COM
+cp apps/dos-src/HELLO.COM build/fat_root/HELLO.COM
+cp apps/dos-src/VERDOS.COM build/fat_root/VERDOS.COM
+cp apps/dos-src/CAT.COM build/fat_root/CAT.COM
+cp apps/dos-src/MZDEMO.EXE build/fat_root/MZDEMO.EXE
 printf 'Nombre largo VFAT en la raiz del volumen (para probar el parser LFN).\r\n' > "build/fat_root/Notas de la version 0.1.txt"
 mkdir -p build/fat_root/FDOS
 cat > build/fat_root/FDOS/USBGUARD.CNF << 'EOF'
@@ -84,10 +91,12 @@ mcopy -i build/fat.img build/fat_root/README.TXT ::/README.TXT
 mcopy -i build/fat.img build/fat_root/DOCS/NOTES.TXT ::/DOCS/NOTES.TXT
 mcopy -i build/fat.img "build/fat_root/DOCS/Guia de inicio rapido.txt" "::/DOCS/Guia de inicio rapido.txt"
 mcopy -i build/fat.img build/fat_root/SYSTEM/CONFIG.SYS ::/SYSTEM/CONFIG.SYS
-mcopy -i build/fat.img build/fat_root/SYSTEM/FDOSKRNL.SYS ::/SYSTEM/FDOSKRNL.SYS
 mcopy -i build/fat.img build/fat_root/SYSTEM/CONFIG.BAK ::/SYSTEM/CONFIG.BAK
 mcopy -i build/fat.img build/fat_root/APPS/DEMO.TXT ::/APPS/DEMO.TXT
-mcopy -i build/fat.img build/fat_root/APPS/HELLO.COM ::/APPS/HELLO.COM
+mcopy -i build/fat.img build/fat_root/HELLO.COM ::/HELLO.COM
+mcopy -i build/fat.img build/fat_root/VERDOS.COM ::/VERDOS.COM
+mcopy -i build/fat.img build/fat_root/CAT.COM ::/CAT.COM
+mcopy -i build/fat.img build/fat_root/MZDEMO.EXE ::/MZDEMO.EXE
 mcopy -i build/fat.img "build/fat_root/Notas de la version 0.1.txt" "::/Notas de la version 0.1.txt"
 # Programa de prueba externo (si existe)
 if [ -f "/home/administrador/Descargas/exe/readntfs/READNTFS.EXE" ]; then

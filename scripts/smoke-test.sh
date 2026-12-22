@@ -73,8 +73,8 @@ if command -v mtype >/dev/null 2>&1; then
         exit 1
     fi
     echo "[smoke] OK: C:\\INT21.TXT contiene el texto escrito desde el kernel."
-    if mdir -i build/fat.img ::/HELLO.COM >/dev/null 2>&1; then
-        echo "[smoke] OK: C:\\HELLO.COM creado desde el kernel (demo emu8086)."
+    if mdir -i build/fat.img ::/EMU86.COM >/dev/null 2>&1; then
+        echo "[smoke] OK: C:\\EMU86.COM creado desde el kernel (demo emu8086)."
     fi
 fi
 

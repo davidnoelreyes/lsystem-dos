@@ -9,6 +9,8 @@ use core::fmt::Write;
 
 const MEM_SIZE: usize = 1024 * 1024; // 1 MiB espacio DOS
 
+#[inline] fn a_i8(ax:u16)->i8 { ax as u8 as i8 }
+
 pub struct Cpu8086 {
     pub ax: u16,
     pub bx: u16,
@@ -25,13 +27,14 @@ pub struct Cpu8086 {
     pub ss: u16,
     pub flags: u16, // bit0 CF, bit6 ZF, bit7 SF
     pub halted: bool,
+    pub fault: bool,
 }
 
 impl Cpu8086 {
     pub fn new() -> Self {
         Self {
             ax: 0, bx: 0, cx: 0, dx: 0, si: 0, di: 0, bp: 0, sp: 0xFFFE,
-            ip: 0x100, cs: 0, ds: 0, es: 0, ss: 0, flags: 0x0002, halted: false,
+            ip: 0x100, cs: 0, ds: 0, es: 0, ss: 0, flags: 0x0002, halted: false, fault: false,
         }
     }
 
@@ -186,12 +189,27 @@ impl Cpu8086 {
         if num == 0x10 {
             let ah = (self.ax >> 8) as u8;
             match ah {
-                0x00 => { /* set video mode - ignore */ }
-                0x02 => { /* set cursor pos - ignore */ }
-                0x03 => { self.cx = 0x0607; self.dx = 0; } // cursor pos/shape
-                0x06 | 0x07 => { /* scroll - ignore */ }
-                0x08 => { self.ax = 0x0720; } // read char/attr
-                0x0E => { /* teletype output - ignore */ }
+                0x00 => { unsafe { TEXT_ROW=0; TEXT_COL=0; } }
+                0x02 => { unsafe { TEXT_ROW=(self.dx>>8) as usize %25; TEXT_COL=(self.dx&0xFF) as usize %80; } }
+                0x03 => { unsafe { self.dx=((TEXT_ROW as u16)<<8)|(TEXT_COL as u16); } self.cx = 0x0607; }
+                0x06 | 0x07 => { let rows=self.ax as usize & 0xFF; let attr=((self.bx>>8) as u8) & 0x7F; text_scroll(mem, rows, attr); }
+                0x08 => { unsafe { self.ax = 0x0720 | (mem[0xB8000 + (TEXT_ROW*80+TEXT_COL)*2] as u16); } }
+                0x0E => {
+                    let ch=self.ax as u8;
+                    unsafe {
+                        match ch {
+                            b'\r' => TEXT_COL=0,
+                            b'\n' => { TEXT_COL=0; TEXT_ROW+=1; }
+                            8 => { if TEXT_COL>0 { TEXT_COL-=1; } }
+                            _ => {
+                                let off=0xB8000 + (TEXT_ROW*80+TEXT_COL)*2;
+                                mem[off]=ch; mem[off+1]=((self.bx as u8)&0x0F)|0x07;
+                                TEXT_COL+=1; if TEXT_COL>=80 { TEXT_COL=0; TEXT_ROW+=1; }
+                            }
+                        }
+                        if TEXT_ROW>=25 { text_scroll(mem,1,0x07); TEXT_ROW=24; }
+                    }
+                }
                 0x0F => { self.ax = 0x5003; self.bx = 0; } // get video mode
                 0x1A => { self.ax = 0x1A1A; self.bx = 0x0008; self.cx = 0x0000; }
                 _ => {}
@@ -390,6 +408,7 @@ impl Cpu8086 {
             if let Some(s) = seg_override { self.ds = s; }
             match op {
                 0x90 => {} // NOP
+                0x91..=0x97 => { let r=op-0x90; let tmp=self.ax; self.ax=self.get_reg16(r); self.set_reg16(r,tmp); } // XCHG AX,r16
                 0xB0..=0xB7 => { let r=op-0xB0; let v=self.fetch8(mem); self.set_reg8(r,v); } // MOV r8,imm8
                 0xB8..=0xBF => { let r=op-0xB8; let v=self.fetch16(mem); self.set_reg16(r,v); } // MOV r16,imm16
                 0xCD => { let n=self.fetch8(mem); self.do_int(mem,n); }
@@ -587,22 +606,105 @@ impl Cpu8086 {
                 0xD3 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=(self.cx&0xFF) as u8; let mut v=self.rm16_get(mem,modrm); for _ in 0..cnt { match op2 {4=>{let c=(v&0x8000)!=0; v<<=1; self.flags=(self.flags&!1)|(c as u16);}5=>{let c=(v&1)!=0; v>>=1; self.flags=(self.flags&!1)|(c as u16);}7=>{let c=(v>>15)&1; v=(v<<1)|c; self.flags=(self.flags&!1)|c;} _=>{} } } self.rm16_set(mem,modrm,v); self.set_zs16(v); }
                 0xC0 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=self.fetch8(mem); let mut v=self.rm8_get(mem,modrm); for _ in 0..cnt { match op2 {4=>{let c=(v&0x80)!=0; v<<=1; self.flags=(self.flags&!1)|(c as u16);}5=>{let c=(v&1)!=0; v>>=1; self.flags=(self.flags&!1)|(c as u16);} _=>{} } } self.rm8_set(mem,modrm,v); self.set_zs8(v); }
                 0xC1 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=self.fetch8(mem); let mut v=self.rm16_get(mem,modrm); for _ in 0..cnt { match op2 {4=>{let c=(v&0x8000)!=0; v<<=1; self.flags=(self.flags&!1)|(c as u16);}5=>{let c=(v&1)!=0; v>>=1; self.flags=(self.flags&!1)|(c as u16);}7=>{let c=(v>>15)&1; v=(v<<1)|c; self.flags=(self.flags&!1)|c;} _=>{} } } self.rm16_set(mem,modrm,v); self.set_zs16(v); }
-                0xF6 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); match op2 {0=>{let imm=self.fetch8(mem); let r=v&imm; self.set_zs8(r);} 2=>{let r=(!v).wrapping_add(1); self.rm8_set(mem,modrm,r); self.set_zs8(r);} 4=>{let a=self.ax as u8; let r=a.wrapping_mul(v); self.ax=r as u16;} _=>{} } }
-                0xF7 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); match op2 {0=>{let imm=self.fetch16(mem); let r=v&imm; self.set_zs16(r);} 2=>{let r=(!v).wrapping_add(1); self.rm16_set(mem,modrm,r); self.set_zs16(r);} 3=>{let r=(!v).wrapping_add(1); self.rm16_set(mem,modrm,r); self.set_zs16(r);} 4=>{let r=(self.ax as u32)*(v as u32); self.ax=r as u16; self.dx=(r>>16) as u16;} 6=>{if v!=0 { self.ax=self.ax/v; self.dx=self.ax%v; } } _=>{} } }
+                0xF6 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); match op2 {0=>{let imm=self.fetch8(mem); let r=v&imm; self.set_zs8(r);} 2=>{let r=(!v).wrapping_add(1); self.rm8_set(mem,modrm,r); self.set_zs8(r);} 3=>{let r=(!v).wrapping_add(1); self.rm8_set(mem,modrm,r); self.set_zs8(r);} 4=>{let a=self.ax as u8; let r=(a as u16)*(v as u16); self.ax=r;} 5=>{let r=(a_i8(self.ax) as i16).wrapping_mul(v as i8 as i16); self.ax=r as u16;} 6=>{if v!=0 { let ax=self.ax; let q=ax/(v as u16); let r=ax%(v as u16); self.ax=((r&0xFF)<<8)|(q&0xFF); }} 7=>{if v!=0 { let n=self.ax as i16; let d=v as i8 as i16; if d!=0 { let q=n/d; let r=n%d; self.ax=(((r as u8) as u16)<<8)|((q as u8) as u16); } }} _=>{} } }
+                0xF7 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); match op2 {0=>{let imm=self.fetch16(mem); let r=v&imm; self.set_zs16(r);} 2=>{let r=(!v).wrapping_add(1); self.rm16_set(mem,modrm,r); self.set_zs16(r);} 3=>{let r=(!v).wrapping_add(1); self.rm16_set(mem,modrm,r); self.set_zs16(r);} 4=>{let r=(self.ax as u32)*(v as u32); self.ax=r as u16; self.dx=(r>>16) as u16;} 5=>{let r=((self.ax as i16 as i32).wrapping_mul(v as i16 as i32)) as u32; self.ax=r as u16; self.dx=(r>>16) as u16;} 6=>{if v!=0 { let n=((self.dx as u32)<<16)|(self.ax as u32); let q=n/(v as u32); let r=n%(v as u32); self.ax=q as u16; self.dx=r as u16; }} 7=>{if v!=0 { let n=((((self.dx as u16 as i16) as i32) as i64)<<16)|((self.ax as u16) as i32 as i64); let d=v as i16 as i32 as i64; if d!=0 { let q=n/d; let r=n%d; self.ax=q as u16; self.dx=r as u16; } }} _=>{} } }
                 0xFE => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); match op2 {0=>{let r=v.wrapping_add(1); self.rm8_set(mem,modrm,r); self.set_zs8(r);}1=>{let r=v.wrapping_sub(1); self.rm8_set(mem,modrm,r); self.set_zs8(r);} _=>{} } }
                 0xFF => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); match op2 {0=>{let r=v.wrapping_add(1); self.rm16_set(mem,modrm,r); self.set_zs16(r);}1=>{let r=v.wrapping_sub(1); self.rm16_set(mem,modrm,r); self.set_zs16(r);}2=>{self.push(mem,self.ip); self.ip=v;}4=>{self.ip=v;}6=>{self.push(mem,v);} _=>{} } }
+                // --- ALU con carry (ADC/SBB) ---
+                0x10 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg8(reg); let a=self.rm8_get(mem,modrm); let c=(self.flags&1) as u8; let r=a.wrapping_add(v).wrapping_add(c); self.rm8_set(mem,modrm,r); self.set_zs8(r); self.flags=(self.flags&!1)|if (a as u16)+(v as u16)+(c as u16)>0xFF {1}else{0}; }
+                0x11 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg16(reg); let a=self.rm16_get(mem,modrm); let c=self.flags&1; let r=a.wrapping_add(v).wrapping_add(c); self.rm16_set(mem,modrm,r); self.set_zs16(r); self.flags=(self.flags&!1)|if (a as u32)+(v as u32)+(c as u32)>0xFFFF {1}else{0}; }
+                0x12 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); let a=self.get_reg8(reg); let c=(self.flags&1) as u8; let r=a.wrapping_add(v).wrapping_add(c); self.set_reg8(reg,r); self.set_zs8(r); self.flags=(self.flags&!1)|if (a as u16)+(v as u16)+(c as u16)>0xFF {1}else{0}; }
+                0x13 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); let a=self.get_reg16(reg); let c=self.flags&1; let r=a.wrapping_add(v).wrapping_add(c); self.set_reg16(reg,r); self.set_zs16(r); self.flags=(self.flags&!1)|if (a as u32)+(v as u32)+(c as u32)>0xFFFF {1}else{0}; }
+                0x14 => { let imm=self.fetch8(mem); let a=self.ax as u8; let c=(self.flags&1) as u8; let r=a.wrapping_add(imm).wrapping_add(c); self.ax=(self.ax&0xFF00)|(r as u16); self.set_zs8(r); self.flags=(self.flags&!1)|if (a as u16)+(imm as u16)+(c as u16)>0xFF {1}else{0}; }
+                0x15 => { let imm=self.fetch16(mem); let a=self.ax; let c=self.flags&1; let r=a.wrapping_add(imm).wrapping_add(c); self.ax=r; self.set_zs16(r); self.flags=(self.flags&!1)|if (a as u32)+(imm as u32)+(c as u32)>0xFFFF {1}else{0}; }
+                0x18 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg8(reg); let a=self.rm8_get(mem,modrm); let c=(self.flags&1) as u8; let r=a.wrapping_sub(v).wrapping_sub(c); self.rm8_set(mem,modrm,r); self.set_zs8(r); self.flags=(self.flags&!1)|if (a as u16)<(v as u16)+(c as u16) {1}else{0}; }
+                0x19 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg16(reg); let a=self.rm16_get(mem,modrm); let c=self.flags&1; let r=a.wrapping_sub(v).wrapping_sub(c); self.rm16_set(mem,modrm,r); self.set_zs16(r); self.flags=(self.flags&!1)|if (a as u32)<(v as u32)+(c as u32) {1}else{0}; }
+                0x1A => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); let a=self.get_reg8(reg); let c=(self.flags&1) as u8; let r=a.wrapping_sub(v).wrapping_sub(c); self.set_reg8(reg,r); self.set_zs8(r); self.flags=(self.flags&!1)|if (a as u16)<(v as u16)+(c as u16) {1}else{0}; }
+                0x1B => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); let a=self.get_reg16(reg); let c=self.flags&1; let r=a.wrapping_sub(v).wrapping_sub(c); self.set_reg16(reg,r); self.set_zs16(r); self.flags=(self.flags&!1)|if (a as u32)<(v as u32)+(c as u32) {1}else{0}; }
+                0x1C => { let imm=self.fetch8(mem); let a=self.ax as u8; let c=(self.flags&1) as u8; let r=a.wrapping_sub(imm).wrapping_sub(c); self.ax=(self.ax&0xFF00)|(r as u16); self.set_zs8(r); self.flags=(self.flags&!1)|if (a as u16)<(imm as u16)+(c as u16) {1}else{0}; }
+                0x1D => { let imm=self.fetch16(mem); let a=self.ax; let c=self.flags&1; let r=a.wrapping_sub(imm).wrapping_sub(c); self.ax=r; self.set_zs16(r); self.flags=(self.flags&!1)|if (a as u32)<(imm as u32)+(c as u32) {1}else{0}; }
+                // --- TEST / XCHG r/m ---
+                0x84 => { let modrm=self.fetch8(mem); let v=self.rm8_get(mem,modrm); let r=self.get_reg8((modrm>>3)&7); self.set_zs8(v&r); }
+                0x85 => { let modrm=self.fetch8(mem); let v=self.rm16_get(mem,modrm); let r=self.get_reg16((modrm>>3)&7); self.set_zs16(v&r); }
+                0x86 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let a=self.rm8_get(mem,modrm); let b=self.get_reg8(reg); self.rm8_set(mem,modrm,b); self.set_reg8(reg,a); }
+                0x87 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let a=self.rm16_get(mem,modrm); let b=self.get_reg16(reg); self.rm16_set(mem,modrm,b); self.set_reg16(reg,a); }
+                // --- PUSHA/POPA ---
+                0x60 => { let sp0=self.sp; for v in [self.ax,self.cx,self.dx,self.bx,sp0,self.bp,self.si,self.di] { self.push(mem,v); } }
+                0x61 => { self.di=self.pop(mem); self.si=self.pop(mem); self.bp=self.pop(mem); let _=self.pop(mem); self.bx=self.pop(mem); self.dx=self.pop(mem); self.cx=self.pop(mem); self.ax=self.pop(mem); }
+                // --- POP r/m16 ---
+                0x8F => { let modrm=self.fetch8(mem); let v=self.pop(mem); self.rm16_set(mem,modrm,v); }
+                // --- banderas / BCD / varios ---
+                0x9B => {} // WAIT/FWAIT (noop sin FPU)
+                0x9E => { self.flags = (self.flags & 0xFF00) | ((self.ax>>8) & 0xFF); } // SAHF
+                0x9F => { self.ax = (self.ax & 0x00FF) | ((((self.flags as u8) | 0x02) as u16) << 8); } // LAHF
+                0xD4 => { let base=self.fetch8(mem); if base!=0 { let al=self.ax as u8; let ah=al/base; let al2=al%base; self.ax=((ah as u16)<<8)|(al2 as u16); } } // AAM
+                0xD5 => { let base=self.fetch8(mem); let al=self.ax as u8; let ah=(self.ax>>8) as u8; let v=ah.wrapping_mul(base).wrapping_add(al); self.ax=v as u16; self.set_zs8(v); } // AAD
+                0xD7 => { let addr=((self.ds as usize)<<4)+self.bx as usize+self.ax as usize; self.ax=(self.ax&0xFF00)|(mem[addr] as u16); } // XLATB
+                0xCF => { self.ip=self.pop(mem); self.cs=self.pop(mem); self.flags=self.pop(mem); } // IRET
+                0xEA => { let off=self.fetch16(mem); let seg=self.fetch16(mem); self.ip=off; self.cs=seg; } // JMP far
+                0x9A => { let off=self.fetch16(mem); let seg=self.fetch16(mem); self.push(mem,self.cs); self.push(mem,self.ip); self.cs=seg; self.ip=off; } // CALL far
+                0xC4 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let off=self.rm16_get(mem,modrm); let seg=self.mem16(mem,self.ds,off.wrapping_add(2)); self.set_reg16(reg,off); self.es=seg; } // LES
+                0xC5 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let off=self.rm16_get(mem,modrm); let seg=self.mem16(mem,self.ds,off.wrapping_add(2)); self.set_reg16(reg,off); self.ds=seg; } // LDS
+                0xE0 => { let rel=self.fetch8(mem) as i8; self.cx=self.cx.wrapping_sub(1); if self.cx!=0 && !self.zf() { self.ip=self.ip.wrapping_add(rel as u16); } } // LOOPNE
+                0xE1 => { let rel=self.fetch8(mem) as i8; self.cx=self.cx.wrapping_sub(1); if self.cx!=0 && self.zf() { self.ip=self.ip.wrapping_add(rel as u16); } } // LOOPE
                 _ => {
                     static mut OP_N: u32 = 0;
                     unsafe { if OP_N < 30 { let mut s=SerialPort::com1(); let _=writeln!(s, "[emu86] OP {:02X} no soportado en CS:IP={:04X}:{:04X}", op, self.cs, self.ip.wrapping_sub(1)); OP_N+=1; } }
+                    self.fault = true;
                     self.halted = true;
                 }
             }
-            self.ds = saved_ds;
+            // solo deshacer el override de segmento, no los cambios reales de DS
+            if seg_override.is_some() { self.ds = saved_ds; }
+        }
+        if !self.halted && steps >= max_steps {
+            unsafe { let mut s=SerialPort::com1(); let _=writeln!(s, "[emu86] limite de pasos CS:IP={:04X}:{:04X} DS={:04X}", self.cs, self.ip, self.ds); }
         }
     }
 }
 
 static mut EMU_MEM: [u8; MEM_SIZE] = [0; MEM_SIZE];
+static mut TEXT_ROW: usize = 0;
+static mut TEXT_COL: usize = 0;
+
+fn text_scroll(mem:&mut [u8; MEM_SIZE], rows:usize, attr:u8) {
+    let n = rows.max(1).min(25);
+    for r in 0..(25-n) {
+        for c in 0..80 {
+            let src = 0xB8000 + ((r+n)*80 + c)*2;
+            let dst = 0xB8000 + (r*80 + c)*2;
+            mem[dst]=mem[src]; mem[dst+1]=mem[src+1];
+        }
+    }
+    for r in (25-n)..25 {
+        for c in 0..80 {
+            let dst = 0xB8000 + (r*80 + c)*2;
+            mem[dst]=b' '; mem[dst+1]=attr;
+        }
+    }
+}
+
+/// Vuelca la pantalla de texto 80x25 (0xB8000) como lineas de texto.
+pub fn take_text_screen(out:&mut [u8]) -> usize {
+    unsafe {
+        let mem = &*core::ptr::addr_of!(EMU_MEM);
+        let mut n=0usize;
+        for row in 0..25 {
+            let mut len=80usize;
+            while len>0 {
+                let ch = mem[0xB8000 + (row*80 + len-1)*2];
+                if ch==b' ' || ch==0 { len-=1; } else { break; }
+            }
+            if len==0 { continue; }
+            for col in 0..len {
+                let ch = mem[0xB8000 + (row*80 + col)*2];
+                if n<out.len() { out[n]= if ch>=0x20 && ch<0x7F { ch } else { b' ' }; n+=1; }
+            }
+            if n<out.len() { out[n]=b'\n'; n+=1; }
+        }
+        n
+    }
+}
 
 /// Carga y ejecuta una imagen MZ .EXE.
 pub fn run_exe(image: &[u8]) -> bool {
@@ -664,8 +766,8 @@ pub fn run_exe(image: &[u8]) -> bool {
         cpu.ds = psp_seg;
         cpu.es = psp_seg;
         cpu.run(mem, 500_000);
+        cpu.halted && !cpu.fault
     }
-    true
 }
 
 /// Ejecuta imagen DOS detectando COM o EXE MZ.
@@ -690,6 +792,6 @@ pub fn run_com(image: &[u8]) -> bool {
         let mut cpu = Cpu8086::new();
         cpu.cs=0; cpu.ds=0; cpu.es=0; cpu.ss=0; cpu.sp=0xFFFE;
         cpu.run(mem, 200_000);
+        cpu.halted && !cpu.fault
     }
-    true
 }

@@ -69,7 +69,7 @@ En framebuffer 1280×720×32 (y espejo por COM1):
 3. Listado de directorio raíz FAT (8.3 + LFN).
 4. Hito 2: selftest `INT 21h` real + creación de `C:\INT21.TXT`.
 5. Hito 3: init PIC/PIT/PS/2, STI y paso a escritorio gráfico (WM básico).
-6. En la imagen FAT de smoke se crea también `C:\HELLO.COM` y se valida la
+6. En la imagen FAT de smoke se crea también `C:\EMU86.COM` y se valida la
    base del emulador 8086 (`.COM`, INT 21h AH=09h/4Ch).
 
 ## NTFS (solo lectura)

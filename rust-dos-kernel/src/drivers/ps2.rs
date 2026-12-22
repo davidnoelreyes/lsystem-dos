@@ -296,11 +296,11 @@ pub fn init() {
     let _ = read_data(); // ACK
     let _ = read_data(); // BAT
 
-    // Defaults + scancode set 1 + enable scanning (0xF4) + ACK
+    // Defaults + enable scanning (0xF4) + ACK
     let _ = keyboard_cmd(0xF6); // set defaults
-    let _ = keyboard_cmd(0xF0); // select scancode set
-    let _ = write_data(0x01);   // set 1
-    let _ = read_data();
+    // El 8042 tiene la traduccion set2->set1 activada (bit 6): el teclado debe
+    // quedar en set 2 o los makes llegan corruptos (los breaks pasan intactos).
+    let _ = keyboard_cmd_data(0xF0, 0x02); // select scancode set 2
     if write_data(0xF4) {
         // esperar ACK 0xFA
         for _ in 0..8 {

@@ -969,7 +969,7 @@ pub fn dispatch(regs: &mut Regs) {
             ok(regs, 0);
         }
         0x30 => {
-            ok(regs, 0x0701); // FreeDOS 7.1 (hdr/version.h)
+            ok(regs, 0x0A07); // DOS 7.10: AL=major(7), AH=minor(10)
             regs.set_bx(0);
         }
         0x33 => {
@@ -1516,7 +1516,7 @@ pub fn selftest() {
     raw_int21(&mut r);
     all &= report(
         con,
-        r.ax() == 0x0701 && r.carry() == false,
+        r.ax() == 0x0A07 && r.carry() == false,
         "INT 21h real (int 0x21): AH=30h devuelve version 7.1 de FDOS/kernel.",
     );
 
@@ -1684,9 +1684,9 @@ pub fn selftest() {
     crate::dos::emu86::run_com(demo);
     let _ = writeln!(con, "");
 
-    // Guardar demo como HELLO.COM en FAT y ejecutarla desde disco.
+    // Guardar demo como EMU86.COM en FAT y ejecutarla desde disco (no pisa apps reales).
     let mut r = Regs::with_ah(0x3C);
-    set_path(&mut r, b"C:\\HELLO.COM\0");
+    set_path(&mut r, b"C:\\EMU86.COM\0");
     dispatch(&mut r);
     let com_handle = r.ax();
     let mut com_created = !r.carry();
@@ -1701,7 +1701,7 @@ pub fn selftest() {
     }
     // Cargar desde FAT y ejecutar
     let mut r = Regs::with_ah(0x3D);
-    set_path(&mut r, b"C:\\HELLO.COM\0");
+    set_path(&mut r, b"C:\\EMU86.COM\0");
     dispatch(&mut r);
     let h = r.ax();
     let mut loaded = !r.carry();
