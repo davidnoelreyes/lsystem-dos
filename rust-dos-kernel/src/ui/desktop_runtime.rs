@@ -102,30 +102,20 @@ fn open_fs_item(st:&mut FsState, term:&mut TermState, ed:&mut EditorState, idx:u
 fn run_dos_file(name:&str, term:&mut TermState){
     static mut PROG_BUF: [u8; 512*1024] = [0; 512*1024];
     let nm = name.trim().to_ascii_uppercase();
+    if crate::dos::emu86::session_active() {
+        term.lines.push(String::from("Ya hay un programa DOS en ejecucion (usa su pantalla)."));
+        return;
+    }
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(PROG_BUF) };
     match crate::dos::int21::read_file_cwd(nm.as_bytes(), buf) {
         Ok(n) if n>0 => {
+            term.lines.clear();
             term.lines.push(format!("C:\\> {}", nm));
-            term.lines.push(format!("[exec] {} ({} bytes) emu8086", nm, n));
-            { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] {} ({} bytes) emu8086\n", nm, n); }
-            crate::dos::gui_capture_start();
-            let ok = crate::dos::emu86::run_dos_image(&buf[..n]);
-            let mut out=[0u8;2048];
-            let m = crate::dos::gui_capture_take(&mut out);
-            if m>0 {
-                let txt = core::str::from_utf8(&out[..m]).unwrap_or("");
-                for l in txt.lines() { term.lines.push(String::from(l)); }
-                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] out: {}\n", txt.trim_end()); }
+            if crate::dos::emu86::start_image(&buf[..n]) {
+                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] {} ({} bytes) emu8086 (sesion)\n", nm, n); }
+            } else {
+                term.lines.push(format!("{}: no se pudo cargar (formato no soportado)", nm));
             }
-            // volcar pantalla de texto 80x25 (programas que escriben en 0xB8000 o INT 10h)
-            let mut scr=[0u8;4096];
-            let sn = crate::dos::emu86::take_text_screen(&mut scr);
-            if sn>0 {
-                let txt = core::str::from_utf8(&scr[..sn]).unwrap_or("");
-                for l in txt.lines().take(25) { term.lines.push(String::from(l)); }
-                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] screen:\n{}-end-\n", txt); }
-            }
-            if !ok { term.lines.push(String::from("[exec] no termino normalmente (opcode no soportado o limite de pasos)")); }
         }
         Ok(_) => { term.lines.push(format!("{}: archivo vacio", nm)); }
         Err(_) => { term.lines.push(format!("{}: no se pudo leer (no existe o excede 512KB de emu8086)", nm)); }
@@ -424,6 +414,33 @@ pub fn run(fb: &mut Framebuffer) -> ! {
             let mut sp=SerialPort::com1(); let _=write!(sp, "[GUI] tick={} i8042={:02X} pic1={:02X}\n", diag, st, pic1);
         }
         if diag%200==0 { webamp_tick(&mut webamp); if webamp.playing { need_redraw=true; } }
+        // sesion DOS interactiva: una rodaja por frame
+        if crate::dos::emu86::session_active() {
+            crate::dos::gui_capture_start();
+            let st = crate::dos::emu86::step_slice(30000);
+            let mut cap=[0u8;2048];
+            let cn = crate::dos::gui_capture_take(&mut cap);
+            if cn>0 {
+                let t = core::str::from_utf8(&cap[..cn]).unwrap_or("");
+                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] out: {}\n", t.trim_end()); }
+            }
+            let mut scr=[0u8;4096];
+            let sn = crate::dos::emu86::take_text_screen(&mut scr);
+            if sn>0 {
+                let t = core::str::from_utf8(&scr[..sn]).unwrap_or("");
+                let mut v: Vec<String> = Vec::new();
+                for l in t.lines() { v.push(String::from(l)); }
+                term.lines = v;
+            }
+            if st != 0 {
+                let mut scr2=[0u8;4096];
+                let sn2=crate::dos::emu86::take_text_screen(&mut scr2);
+                let t2=core::str::from_utf8(&scr2[..sn2]).unwrap_or("");
+                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] fin sesion st={}\n[EXEC] screen final:\n{}-end-\n", st, t2); }
+                term.lines.push(String::from(if st==1 { "[programa terminado]" } else { "[programa abortado: opcode no soportado]" }));
+            }
+            need_redraw = true;
+        }
         // mouse
         let mut cursor_only = false;
         if ps2::mouse_take_changed() {
@@ -464,6 +481,7 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                                 if ii<6 { unsafe{ WINS[ii].visible=true; bring_front(ii); if ii==1 { ls_into(&mut fs); } } }
                                 else { unsafe{ WINS[0].visible=true; bring_front(0); } run_dos_file(FILE_ICONS[ii-6], &mut term); }
                                 unsafe{ DRAG_ICON=None; }
+                                need_redraw = true;
                             }
                         } else {
                             // doble click en escritorio vacio: crear archivo
@@ -527,8 +545,15 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                                 let c=g.client_rect();
                                 // boton Instalar ZIP
                                                                 if mx>=c.x+12 && mx<=c.x+160 && my>=c.y+c.h-52 && my<=c.y+c.h-28 {
-                                    fs.status = String::from("Instalando ZIP...");
+                                    fs.status = String::from("Descargando e instalando...");
                                     unsafe { STORE_PROGRESS = 10; }
+                                    // 1) intento real por red (catalog + ZIP via HTTP)
+                                    let nfiles = crate::net::store_selftest::install_from_network();
+                                    if nfiles > 0 {
+                                        unsafe { STORE_PROGRESS = 100; }
+                                        fs.status = format!("Instalado en C:\\APPS\\STORE ({} archivos desde red)", nfiles);
+                                        let mut sp=SerialPort::com1(); let _=write!(sp, "[OK] Store GUI: paquete instalado desde red\n");
+                                    } else {
                                     let _ = crate::dos::int21::chdir_simple(b"\\");
                                     let _ = crate::dos::int21::mkdir_cwd(b"APPS"); unsafe { STORE_PROGRESS = 30; }
                                     let _ = crate::dos::int21::chdir_simple(b"APPS");
@@ -547,14 +572,15 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                                     }
                                     unsafe { STORE_PROGRESS = 90; }
                                     if files == 0 {
-                                        let _ = crate::dos::int21::write_text_cwd(b"PKGINFO.TXT", b"L-SYSTEM Store Package\r\nINSTALADO=1\r\n");
-                                        let _ = crate::dos::int21::write_text_cwd(b"README.TXT", b"Paquete instalado por L-SYSTEM Store.\r\n");
-                                        files = 2;
+                                        fs.status = String::from("Error: sin PKG.ZIP local y sin red");
+                                        unsafe { STORE_PROGRESS = 0; }
+                                    } else {
+                                        unsafe { STORE_PROGRESS = 100; }
+                                        fs.status = format!("Instalado en C:\\APPS\\STORE ({} archivos local)", files);
+                                        let mut sp=SerialPort::com1(); let _=core::fmt::Write::write_str(&mut sp, "[OK] Store: paquete instalado en C:\\APPS\\STORE (local)\n");
                                     }
-                                    unsafe { STORE_PROGRESS = 100; }
-                                    fs.status = format!("Instalado en C:\\APPS\\STORE ({} archivos)", files);
-                                    let mut sp=SerialPort::com1(); let _=core::fmt::Write::write_str(&mut sp, "[OK] Store: paquete instalado en C:\\APPS\\STORE\n");
                                     let _ = crate::dos::int21::chdir_simple(b"\\");
+                                    }
                                 }
                             }
                         }
@@ -576,6 +602,10 @@ pub fn run(fb: &mut Framebuffer) -> ! {
         while let Some(sc) = ps2::pop_scancode() {
             let mut sp=SerialPort::com1(); let _=write!(sp, "[PS2-SC] {:02X} consume\n", sc);
             need_redraw=true;
+            if crate::dos::emu86::session_active() {
+                crate::dos::emu86::push_dos_key(sc);
+                continue;
+            }
             let ch_opt = crate::input::keymap::engine().feed_ps2_set1(sc);
             let t = unsafe{ top_win() };
             let term_focus = unsafe{ WINS[t].visible && WINS[t].app==App::Term };

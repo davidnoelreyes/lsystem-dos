@@ -75,6 +75,48 @@ pub fn run() {
     }
 }
 
+/// Descarga catalog.json + primer paquete por HTTP (10.0.2.2:8080) y lo instala
+/// en C:\APPS\STORE. Devuelve el numero de archivos extraidos (0 si falla).
+pub fn install_from_network() -> usize {
+    let mut s = crate::arch::serial::SerialPort::com1();
+    // Si no hay NIC activa (modo GUI normal), inicializarla + DHCP ahora.
+    if unsafe { super::pktdrv::active_kind() } == 0 {
+        let _ = writeln!(s, "[INFO] Store GUI: inicializando NIC...");
+        super::selftest::run_e1000_dhcp_test();
+    }
+    let mut cat = [0u8; 8192];
+    let cn = match super::http::http_get([10,0,2,2], 8080, "/catalog.json", &mut cat) {
+        Some(n) if n > 10 => n,
+        _ => { let _ = writeln!(s, "[WARN] Store GUI: sin red (catalog.json)"); return 0; }
+    };
+    let _ = writeln!(s, "[OK] Store GUI: catalog.json descargado ({} bytes)", cn);
+    let body = &cat[..cn];
+    let mut url = [0u8; 128]; let mut ul = 0usize;
+    if let Some(pos) = find_bytes(body, b"\"download_url\": \"") {
+        let start = pos + b"\"download_url\": \"".len();
+        let mut i = start;
+        while i < body.len() && body[i] != b'"' && ul < url.len() { url[ul] = body[i]; ul += 1; i += 1; }
+    }
+    if ul == 0 { let d = b"/packages/links2-2.30.zip"; url[..d.len()].copy_from_slice(d); ul = d.len(); }
+    let us = core::str::from_utf8(&url[..ul]).unwrap_or("/packages/links2-2.30.zip");
+    let mut zip = [0u8; 16384];
+    let zn = match super::http::http_get([10,0,2,2], 8080, us, &mut zip) {
+        Some(n) if n > 30 => n,
+        _ => { let _ = writeln!(s, "[WARN] Store GUI: sin red (paquete)"); return 0; }
+    };
+    let _ = writeln!(s, "[OK] Store GUI: paquete descargado ({} bytes)", zn);
+    let _ = crate::dos::int21::chdir_simple(b"\\");
+    let _ = crate::dos::int21::mkdir_cwd(b"APPS");
+    let _ = crate::dos::int21::chdir_simple(b"APPS");
+    let _ = crate::dos::int21::mkdir_cwd(b"STORE");
+    let _ = crate::dos::int21::chdir_simple(b"STORE");
+    let files = extract_zip_store(&zip[..zn]);
+    if files > 0 { let _ = crate::dos::int21::write_text_cwd(b"STORE.LNK", b"..\\STORE\\README.TXT\r\n"); }
+    let _ = crate::dos::int21::chdir_simple(b"\\");
+    let _ = writeln!(s, "[OK] Store GUI: {} archivos instalados en C:\\APPS\\STORE", files);
+    files
+}
+
 fn find_bytes(hay:&[u8], needle:&[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len()<needle.len() { return None; }
     for i in 0..=hay.len()-needle.len() { if &hay[i..i+needle.len()]==needle { return Some(i); } }

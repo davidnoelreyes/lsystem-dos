@@ -204,6 +204,31 @@ impl Cpu8086 {
             // Para AH=4Ch terminar
             let ah = (self.ax >> 8) as u8;
             if ah == 0x4C || ah == 0x00 { self.halted = true; return; }
+            if matches!(ah, 0x01 | 0x07 | 0x08) || (ah == 0x06 && (self.dx as u8) == 0xFF) {
+                // entrada de consola desde la cola de teclado DOS
+                match pop_dos_key() {
+                    Some(sc) => { self.ax = (self.ax & 0xFF00) | key_ascii(sc) as u16; }
+                    None => {
+                        self.ax &= 0xFF00;
+                        // bloqueo real (solo AH=01/07/08): reintentar INT 21h
+                        if session_active() && ah != 0x06 { self.ip = self.ip.wrapping_sub(2); }
+                    }
+                }
+                return;
+            }
+            if session_active() {
+                if ah == 0x02 { teletype(mem, self.dx as u8, 0x07); }
+                else if ah == 0x09 {
+                    let base = (((self.ds as usize) << 4) + self.dx as usize) & 0xFFFFF;
+                    let mut a = base;
+                    while a - base < 4096 {
+                        let b = mem[a & 0xFFFFF];
+                        if b == b'$' { break; }
+                        teletype(mem, b, 0x07);
+                        a += 1;
+                    }
+                }
+            }
             int21::dispatch(&mut regs);
             if ah == 0x4A && !regs.carry() {
                 // PSP:02h = nuevo tope tras resize (ES + BX)
@@ -233,22 +258,7 @@ impl Cpu8086 {
                 0x03 => { unsafe { self.dx=((TEXT_ROW as u16)<<8)|(TEXT_COL as u16); } self.cx = 0x0607; }
                 0x06 | 0x07 => { let rows=self.ax as usize & 0xFF; let attr=((self.bx>>8) as u8) & 0x7F; text_scroll(mem, rows, attr); }
                 0x08 => { unsafe { self.ax = 0x0720 | (mem[0xB8000 + (TEXT_ROW*80+TEXT_COL)*2] as u16); } }
-                0x0E => {
-                    let ch=self.ax as u8;
-                    unsafe {
-                        match ch {
-                            b'\r' => TEXT_COL=0,
-                            b'\n' => { TEXT_COL=0; TEXT_ROW+=1; }
-                            8 => { if TEXT_COL>0 { TEXT_COL-=1; } }
-                            _ => {
-                                let off=0xB8000 + (TEXT_ROW*80+TEXT_COL)*2;
-                                mem[off]=ch; mem[off+1]=((self.bx as u8)&0x0F)|0x07;
-                                TEXT_COL+=1; if TEXT_COL>=80 { TEXT_COL=0; TEXT_ROW+=1; }
-                            }
-                        }
-                        if TEXT_ROW>=25 { text_scroll(mem,1,0x07); TEXT_ROW=24; }
-                    }
-                }
+                0x0E => { teletype(mem, self.ax as u8, ((self.bx as u8) & 0x0F) | 0x07); }
                 0x0F => { self.ax = 0x5003; self.bx = 0; } // get video mode
                 0x1A => { self.ax = 0x1A1A; self.bx = 0x0008; self.cx = 0x0000; }
                 _ => {}
@@ -259,9 +269,23 @@ impl Cpu8086 {
         if num == 0x16 {
             let ah = (self.ax >> 8) as u8;
             match ah {
-                0x00 | 0x10 => { self.ax = 0; } // no key
-                0x01 | 0x11 => { self.flags |= 0x40; } // ZF=1 no key available
-                0x02 => { self.ax = 0; }
+                0x00 | 0x10 => {
+                    match pop_dos_key() {
+                        Some(sc) => self.ax = ((sc as u16) << 8) | key_ascii(sc) as u16,
+                        None => {
+                            self.ax = 0;
+                            // bloqueo real: reintentar el INT 16h (CD 16) mientras no haya tecla
+                            if session_active() { self.ip = self.ip.wrapping_sub(2); }
+                        }
+                    }
+                }
+                0x01 | 0x11 => {
+                    match peek_dos_key() {
+                        Some(sc) => { self.ax = ((sc as u16) << 8) | key_ascii(sc) as u16; self.flags &= !0x40; }
+                        None => { self.flags |= 0x40; }
+                    }
+                }
+                0x02 => { self.ax = (self.ax & 0x00FF) | ((self.flags & 0xFF) << 8); }
                 _ => {}
             }
             return;
@@ -748,6 +772,22 @@ static mut RING_N: usize = 0;
 static mut TEXT_ROW: usize = 0;
 static mut TEXT_COL: usize = 0;
 
+fn teletype(mem:&mut [u8; MEM_SIZE], ch:u8, attr:u8) {
+    unsafe {
+        match ch {
+            b'\r' => TEXT_COL = 0,
+            b'\n' => { TEXT_COL = 0; TEXT_ROW += 1; }
+            8 => { if TEXT_COL > 0 { TEXT_COL -= 1; } }
+            _ => {
+                let off = 0xB8000 + (TEXT_ROW*80 + TEXT_COL)*2;
+                mem[off] = ch; mem[off+1] = attr;
+                TEXT_COL += 1; if TEXT_COL >= 80 { TEXT_COL = 0; TEXT_ROW += 1; }
+            }
+        }
+        if TEXT_ROW >= 25 { text_scroll(mem, 1, 0x07); TEXT_ROW = 24; }
+    }
+}
+
 fn text_scroll(mem:&mut [u8; MEM_SIZE], rows:usize, attr:u8) {
     let n = rows.max(1).min(25);
     for r in 0..(25-n) {
@@ -770,28 +810,29 @@ pub fn take_text_screen(out:&mut [u8]) -> usize {
     unsafe {
         let mem = &*core::ptr::addr_of!(EMU_MEM);
         let mut n=0usize;
+        let mut last=0usize;
         for row in 0..25 {
             let mut len=80usize;
             while len>0 {
                 let ch = mem[0xB8000 + (row*80 + len-1)*2];
                 if ch==b' ' || ch==0 { len-=1; } else { break; }
             }
-            if len==0 { continue; }
             for col in 0..len {
                 let ch = mem[0xB8000 + (row*80 + col)*2];
                 if n<out.len() { out[n]= if ch>=0x20 && ch<0x7F { ch } else { b' ' }; n+=1; }
             }
             if n<out.len() { out[n]=b'\n'; n+=1; }
+            if len>0 { last=n; }
         }
-        n
+        last
     }
 }
 
 /// Carga y ejecuta una imagen MZ .EXE.
-pub fn run_exe(image: &[u8]) -> bool {
-    if image.len() < 0x1C { return false; }
+fn prepare_exe(image: &[u8]) -> Option<Cpu8086> {
+    if image.len() < 0x1C { return None; }
     let sig = u16::from_le_bytes([image[0], image[1]]);
-    if sig != 0x5A4D && sig != 0x4D5A { return false; }
+    if sig != 0x5A4D && sig != 0x4D5A { return None; }
     let pages = u16::from_le_bytes([image[4], image[5]]) as usize;
     let bytes_last = u16::from_le_bytes([image[2], image[3]]) as usize;
     let reloc_count = u16::from_le_bytes([image[6], image[7]]) as usize;
@@ -806,12 +847,12 @@ pub fn run_exe(image: &[u8]) -> bool {
     if bytes_last != 0 { file_size = file_size.saturating_sub(512).saturating_add(bytes_last); }
     if file_size > image.len() { file_size = image.len(); }
     let header_size = header_paras * 16;
-    if header_size > file_size { return false; }
+    if header_size > file_size { return None; }
 
     let load_seg: u16 = 0x1000; // segmento de carga fijo dentro de nuestro espacio 64K (simplificado)
     let load_addr = (load_seg as usize) << 4;
     let prog = &image[header_size..file_size];
-    if load_addr + prog.len() >= MEM_SIZE { return false; }
+    if load_addr + prog.len() >= MEM_SIZE { return None; }
 
     unsafe {
         let mem = &mut *core::ptr::addr_of_mut!(EMU_MEM);
@@ -863,12 +904,77 @@ pub fn run_exe(image: &[u8]) -> bool {
         cpu.sp = sp_init;
         cpu.ds = psp_seg;
         cpu.es = psp_seg;
-        cpu.run(mem, 500_000);
-        if exetrace_on() {
-            let mut s=SerialPort::com1();
-            let _=writeln!(s, "[EXETR] fin CS:IP={:04X}:{:04X} AX={:04X} halted={} fault={}", cpu.cs, cpu.ip, cpu.ax, cpu.halted, cpu.fault);
+        Some(cpu)
+    }
+}
+
+// --- sesion interactiva: ejecucion por rodajas, teclado DOS y pantalla ---
+struct Session { cpu: Cpu8086 }
+static mut SESSION: Option<Session> = None;
+
+static mut KQ: [u8; 64] = [0; 64];
+static mut KH: usize = 0;
+static mut KT: usize = 0;
+
+pub fn session_active() -> bool { unsafe { SESSION.is_some() } }
+pub fn stop_session() { unsafe { SESSION = None; } }
+
+pub fn push_dos_key(sc: u8) {
+    unsafe { let n = (KH + 1) % 64; if n != KT { KQ[KH] = sc; KH = n; } }
+}
+fn peek_dos_key() -> Option<u8> { unsafe { if KH == KT { None } else { Some(KQ[KT]) } } }
+fn pop_dos_key() -> Option<u8> { unsafe { let k = peek_dos_key()?; KT = (KT + 1) % 64; Some(k) } }
+
+fn key_ascii(sc: u8) -> u8 {
+    match sc {
+        0x01 => 27, 0x0E => 8, 0x0F => 9, 0x1C => 13, 0x39 => b' ',
+        0x02..=0x0B => b"1234567890"[(sc - 0x02) as usize],
+        0x10..=0x19 => b"qwertyuiop"[(sc - 0x10) as usize],
+        0x1E..=0x26 => b"asdfghjkl"[(sc - 0x1E) as usize],
+        0x2C..=0x32 => b"zxcvbnm"[(sc - 0x2C) as usize],
+        _ => 0,
+    }
+}
+
+/// Carga una imagen en memoria y deja la CPU lista (sin ejecutar).
+pub fn start_image(image: &[u8]) -> bool {
+    if session_active() { return false; }
+    let is_mz = image.len() >= 2 && matches!(u16::from_le_bytes([image[0], image[1]]), 0x5A4D | 0x4D5A);
+    let cpu = if is_mz {
+        match prepare_exe(image) { Some(c) => c, None => return false }
+    } else {
+        prepare_com(image)
+    };
+    unsafe { TEXT_ROW = 0; TEXT_COL = 0; SESSION_STEPS = 0; SESSION_DUMPED = false; SESSION = Some(Session { cpu }); }
+    true
+}
+
+/// Ejecuta hasta `steps` instrucciones. 0=ejecutando, 1=terminado, 2=fallo.
+static mut SESSION_STEPS: usize = 0;
+static mut SESSION_DUMPED: bool = false;
+
+pub fn step_slice(steps: usize) -> u8 {
+    unsafe {
+        let mem = &mut *core::ptr::addr_of_mut!(EMU_MEM);
+        let s = match SESSION.as_mut() { Some(s) => s, None => return 1 };
+        SESSION_STEPS += steps;
+        if exetrace_on() && SESSION_STEPS >= 600_000 && !SESSION_DUMPED {
+            SESSION_DUMPED = true;
+            let mut sp = SerialPort::com1();
+            let n = RING_N;
+            let start = if n > 128 { n - 128 } else { 0 };
+            for k in start..n {
+                let r = &RING[k & 511];
+                let _ = writeln!(sp, "RS {:04X}:{:04X} AX={:04X} BX={:04X} CX={:04X} DX={:04X} SI={:04X} DI={:04X} BP={:04X} SP={:04X} DS={:04X} ES={:04X}",
+                    r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9],r[10],r[11]);
+            }
         }
-        cpu.halted && !cpu.fault
+        s.cpu.run(mem, steps);
+        if s.cpu.halted {
+            let st = if s.cpu.fault { 2 } else { 1 };
+            SESSION = None;
+            st
+        } else { 0 }
     }
 }
 
@@ -881,8 +987,7 @@ pub fn run_dos_image(image: &[u8]) -> bool {
     run_com(image)
 }
 
-/// Ejecuta una imagen .COM (cargada en offset 0x100) y devuelve cuando termina.
-pub fn run_com(image: &[u8]) -> bool {
+fn prepare_com(image: &[u8]) -> Cpu8086 {
     unsafe {
         let mem = &mut *core::ptr::addr_of_mut!(EMU_MEM);
         for b in mem.iter_mut() { *b = 0; }
@@ -893,7 +998,22 @@ pub fn run_com(image: &[u8]) -> bool {
         mem[0x80] = 0; mem[0x81] = 0x0D;
         let mut cpu = Cpu8086::new();
         cpu.cs=0; cpu.ds=0; cpu.es=0; cpu.ss=0; cpu.sp=0xFFFE;
-        cpu.run(mem, 200_000);
-        cpu.halted && !cpu.fault
+        cpu
     }
+}
+
+/// Ejecuta una imagen .COM (cargada en offset 0x100) y devuelve cuando termina.
+pub fn run_com(image: &[u8]) -> bool {
+    let mut cpu = prepare_com(image);
+    let mem = unsafe { &mut *core::ptr::addr_of_mut!(EMU_MEM) };
+    cpu.run(mem, 200_000);
+    cpu.halted && !cpu.fault
+}
+
+/// Ejecuta un EXE MZ de forma sincrona.
+pub fn run_exe(image: &[u8]) -> bool {
+    let mut cpu = match prepare_exe(image) { Some(c) => c, None => return false };
+    let mem = unsafe { &mut *core::ptr::addr_of_mut!(EMU_MEM) };
+    cpu.run(mem, 500_000);
+    cpu.halted && !cpu.fault
 }

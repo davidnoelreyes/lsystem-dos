@@ -34,7 +34,7 @@ ls -l "$KERNEL"
 echo "==> [2/4] Creando imagen FAT${FAT_KIND} de ${FAT_MB} MiB (build/fat.img)"
 # Apps DOS de ejemplo: ensamblar desde fuente real si hay nasm (si no, se usan los .COM ya compilados)
 if command -v nasm >/dev/null 2>&1; then
-    for a in HELLO VERDOS CAT; do nasm -f bin -o "apps/dos-src/$a.COM" "apps/dos-src/$a.ASM"; done
+    for a in HELLO VERDOS CAT KEYECHO; do nasm -f bin -o "apps/dos-src/$a.COM" "apps/dos-src/$a.ASM"; done
     nasm -f bin -o /tmp/mzdemo.bin apps/dos-src/MZDEMO.ASM && python3 apps/dos-src/make_exe.py /tmp/mzdemo.bin apps/dos-src/MZDEMO.EXE >/dev/null
 fi
 rm -rf build/fat.img build/fat_root
@@ -50,6 +50,7 @@ printf 'Aplicacion de ejemplo (se ejecutara en hitos posteriores).\r\n' > build/
 cp apps/dos-src/HELLO.COM build/fat_root/HELLO.COM
 cp apps/dos-src/VERDOS.COM build/fat_root/VERDOS.COM
 cp apps/dos-src/CAT.COM build/fat_root/CAT.COM
+cp apps/dos-src/KEYECHO.COM build/fat_root/KEYECHO.COM
 cp apps/dos-src/MZDEMO.EXE build/fat_root/MZDEMO.EXE
 printf 'Nombre largo VFAT en la raiz del volumen (para probar el parser LFN).\r\n' > "build/fat_root/Notas de la version 0.1.txt"
 mkdir -p build/fat_root/FDOS
@@ -96,6 +97,7 @@ mcopy -i build/fat.img build/fat_root/APPS/DEMO.TXT ::/APPS/DEMO.TXT
 mcopy -i build/fat.img build/fat_root/HELLO.COM ::/HELLO.COM
 mcopy -i build/fat.img build/fat_root/VERDOS.COM ::/VERDOS.COM
 mcopy -i build/fat.img build/fat_root/CAT.COM ::/CAT.COM
+mcopy -i build/fat.img build/fat_root/KEYECHO.COM ::/KEYECHO.COM
 mcopy -i build/fat.img build/fat_root/MZDEMO.EXE ::/MZDEMO.EXE
 mcopy -i build/fat.img "build/fat_root/Notas de la version 0.1.txt" "::/Notas de la version 0.1.txt"
 # Programa de prueba externo (si existe)
