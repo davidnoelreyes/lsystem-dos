@@ -24,6 +24,7 @@ const ERR_FILE: u16 = 0x02;
 const ERR_PATH: u16 = 0x03;
 const ERR_ACCESS: u16 = 0x05;
 const ERR_MEMORY: u16 = 0x08;
+const ERR_BAD_HANDLE: u16 = 0x06;
 const ERR_NO_MORE: u16 = 0x12;
 const ERR_INVALID_DRIVE: u16 = 0x14;
 
@@ -790,6 +791,13 @@ fn alloc_handle(state: &mut DosState, entry: DirEntry, flags: u8) -> DosResult<u
     Err(ERR_ACCESS)
 }
 
+fn alloc_handle_existing(state: &mut DosState, fh: FileHandle) -> Option<u8> {
+    for (i, slot) in state.handles.iter_mut().enumerate() {
+        if slot.is_none() { *slot = Some(fh); return Some(i as u8); }
+    }
+    None
+}
+
 fn dos_time(state: &DosState) -> u16 {
     ((state.clock.hour as u16) << 11)
         | ((state.clock.minute as u16) << 5)
@@ -1097,6 +1105,51 @@ pub fn dispatch(regs: &mut Regs) {
             s.cwd_name = [0;13]; s.cwd_name_len = 0;
             if let Some(e)=r.entry { let (n,nl)=e.short_name(); let c=core::cmp::min(nl,12); s.cwd_name[..c].copy_from_slice(&n[..c]); s.cwd_name_len=c; }
             ok(regs, 0);
+        }
+        0x03 => { ok(regs, 0); } // AUX input (sin dispositivo)
+        0x04 => { ok(regs, 0); } // AUX output
+        0x05 => { ok(regs, 0); } // printer output
+        0x45 => { // DUP handle
+            let idx = regs.bx() as usize;
+            let h = unsafe { state() };
+            let src = if idx < MAX_HANDLES { h.handles[idx] } else { None };
+            match src {
+                Some(fh) => match alloc_handle_existing(unsafe { state() }, fh) {
+                    Some(nh) => ok(regs, nh as u16),
+                    None => fail(regs, ERR_ACCESS),
+                },
+                None => fail(regs, ERR_BAD_HANDLE),
+            }
+        }
+        0x46 => { // DUP2: CX = destino
+            let idx = regs.bx() as usize;
+            let dst = regs.cx() as usize;
+            let st = unsafe { state() };
+            if idx >= MAX_HANDLES || dst >= MAX_HANDLES { fail(regs, ERR_BAD_HANDLE); }
+            else {
+                let src = st.handles[idx];
+                match src {
+                    Some(fh) => { st.handles[dst] = Some(fh); ok(regs, 0); }
+                    None => fail(regs, ERR_BAD_HANDLE),
+                }
+            }
+        }
+        0x50 => { // SET PSP
+            unsafe { state().psp_seg = regs.bx(); }
+            ok(regs, 0);
+        }
+        0x51 => { // GET PSP
+            let psp = unsafe { state().psp_seg };
+            ok(regs, psp);
+        }
+        0x59 => { // GET EXTENDED ERROR
+            regs.set_bx(0); regs.set_cx(0); regs.set_dx(0);
+            ok(regs, 0);
+        }
+        0x61 => { ok(regs, 0); } // sin usar
+        0x62 => {
+            let psp = unsafe { state().psp_seg };
+            ok(regs, psp);
         }
         0x47 => {
             // GET CWD (DL=drive, DS:SI=64-byte buffer)
