@@ -24,7 +24,7 @@ static mut WINS: [Win; 6] = [
     Win{app:App::Hermes,  g:ozw::WindowGeom{x:120,y:90,w:760,h:460,state:ozw::WindowState::Normal,restore:TRect::new(120,90,760,460)}, visible:false},
     Win{app:App::Webamp,  g:ozw::WindowGeom{x:200,y:140,w:420,h:260,state:ozw::WindowState::Normal,restore:TRect::new(200,140,420,260)}, visible:false},
 ];
-static mut Z: [usize; 6] = [0,1,2,3,4,5];
+static mut Z: [usize; 6] = [1,2,3,4,5,0]; // back->front (Terminal al frente)
 static mut START_OPEN: bool = false;
 static mut DRAG: Option<(usize,i32,i32)> = None;
 static mut THEME_ACCENT: u32 = 0xFF0078D4;
@@ -38,8 +38,8 @@ static mut CUR_X: i32 = 512; static mut CUR_Y: i32 = 384;
 static mut UNDER: [u32; 24*24] = [0;24*24]; static mut UNDER_OK: bool = false; static mut UX:i32=0; static mut UY:i32=0;
 const CUR_W:i32=24; const CUR_H:i32=24;
 
-fn bring_front(i:usize){ unsafe { let mut p=0; while p<5 { if Z[p]==i { break; } p+=1; } for k in p..4 { Z[k]=Z[k+1]; } Z[4]=i; } }
-fn top_win()->usize{ unsafe{Z[4]} }
+fn bring_front(i:usize){ unsafe { let mut p=0; while p<6 { if Z[p]==i { break; } p+=1; } if p>=6 { return; } for k in p..5 { Z[k]=Z[k+1]; } Z[5]=i; } }
+fn top_win()->usize{ unsafe { for i in (0..6).rev() { let idx=Z[i]; if WINS[idx].visible { return idx; } } Z[5] } }
 fn title(a:App)->&'static str{ match a { App::Term=>"L-SYSTEM Terminal", App::Explorer=>"L-SYSTEM Explorer (FAT32/NTFS)", App::Store=>"L-SYSTEM Store", App::Config=>"Configuracion L-SYSTEM", App::Hermes=>"Hermes Browser (L-SYSTEM Nativo)", App::Webamp=>"Webamp (L-SYSTEM Nativo)" } }
 
 unsafe fn save_under(buf:&OzoneBuffer,x:i32,y:i32){ UX=x;UY=y; let mut i=0; for dy in 0..CUR_H { for dx in 0..CUR_W { let px=x+dx; let py=y+dy; UNDER[i]= if px>=0&&py>=0&&px<buf.width&&py<buf.height { *buf.ptr.add((py*buf.pitch_px+px) as usize) } else {0}; i+=1; } } UNDER_OK=true; }

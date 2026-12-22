@@ -1,5 +1,8 @@
-//! Minimal HTTP GET client over e1000 (QEMU slirp) - no_std, selftest use.
+//! Minimal HTTP GET client over the active NetDevice (e1000/rtl8139/virtio)
+//! - no_std, selftest use.
 use core::fmt::Write;
+
+static mut HTTP_PORT: u16 = 40200;
 
 fn csum(mut sum: u32, data: &[u8]) -> u16 {
     let mut i = 0;
@@ -16,37 +19,48 @@ fn tcp_checksum(src:[u8;4], dst:[u8;4], tcp:&[u8]) -> u16 {
     sum += u16::from_be_bytes([src[0],src[1]]) as u32;
     sum += u16::from_be_bytes([src[2],src[3]]) as u32;
     sum += u16::from_be_bytes([dst[0],dst[1]]) as u32;
+    sum += u16::from_be_bytes([dst[2],dst[3]]) as u32;
     sum += 6u32;
     sum += tcp.len() as u32;
     csum(sum, tcp)
 }
 
 pub fn http_get(ip:[u8;4], port:u16, path:&str, out:&mut [u8]) -> Option<usize> {
+    // MAC/IP de la NIC activa (e1000 global o pktdrv)
     let (our_mac, our_ip) = unsafe {
-        let nic = super::e1000::global_mut()?;
-        (nic.mac, [10,0,2,15u8])
+        if let Some(nic) = super::e1000::global_mut() {
+            (nic.mac, [10,0,2,15u8])
+        } else {
+            let p = super::pktdrv::PKT;
+            (p.mac, [10,0,2,15u8])
+        }
     };
-    let gw_mac = [0xff,0xff,0xff,0xff,0xff,0xff];
-    // ARP resolve
-    let mut arp = [0u8;42];
-    arp[0..6].copy_from_slice(&gw_mac); arp[6..12].copy_from_slice(&our_mac); arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
-    arp[14..16].copy_from_slice(&1u16.to_be_bytes()); arp[16..18].copy_from_slice(&0x0800u16.to_be_bytes()); arp[18]=6; arp[19]=4; arp[20..22].copy_from_slice(&1u16.to_be_bytes());
+    // ARP resolve: broadcast a la IP destino
+    let mut arp = [0u8;60];
+    for i in 0..6 { arp[i]=0xFF; }
+    arp[6..12].copy_from_slice(&our_mac); arp[12]=0x08; arp[13]=0x06;
+    arp[14]=0x00; arp[15]=0x01; arp[16]=0x08; arp[17]=0x00; arp[18]=6; arp[19]=4;
+    arp[20]=0x00; arp[21]=1;
     arp[22..28].copy_from_slice(&our_mac); arp[28..32].copy_from_slice(&our_ip); arp[38..42].copy_from_slice(&ip);
-    unsafe { let _ = super::e1000::global_mut()?.send_frame(&arp); }
+    let _ = unsafe { super::pktdrv::send_frame_direct(&arp) };
     let mut dst_mac = [0x52,0x55,0x0a,0x00,0x02,0x02]; // QEMU slirp default gateway mac fallback
     let mut rx=[0u8;1536];
-    for _ in 0..300u32 { // ~3s with PIT 100Hz
-        let got = unsafe { super::e1000::global_mut()?.poll_rx_frame(&mut rx) };
+    for _ in 0..300u32 { // ~3s con PIT 100Hz
+        let got = unsafe { super::pktdrv::poll_frame(&mut rx) };
         if let Some(n)=got {
-            if n>=42 && u16::from_be_bytes([rx[12],rx[13]])==0x0806 && u16::from_be_bytes([rx[20],rx[21]])==2 {
-                let sip=[rx[28],rx[29],rx[30],rx[31]];
-                if sip==ip { dst_mac.copy_from_slice(&rx[6..12]); break; }
+            if n>=42 && u16::from_be_bytes([rx[12],rx[13]])==0x0806 {
+                dst_mac.copy_from_slice(&rx[6..12]); break;
             }
         }
         unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)); }
     }
 
-    let src_port: u16 = 40200;
+    // puerto de origen: distinto en cada llamada (evita estado TCP compartido)
+    let src_port: u16 = unsafe {
+        let p = HTTP_PORT;
+        HTTP_PORT = HTTP_PORT.wrapping_add(1);
+        p
+    };
     let mut seq: u32 = 0x12345678;
     let mut ack: u32 = 0;
 
@@ -64,15 +78,17 @@ pub fn http_get(ip:[u8;4], port:u16, path:&str, out:&mut [u8]) -> Option<usize> 
         tf[20..20+payload.len()].copy_from_slice(payload);
         let c=tcp_checksum(our_ip, ip, &frame[14+iphl..14+iphl+tcphl+payload.len()]);
         let tf2=&mut frame[14+iphl..14+iphl+tcphl+payload.len()]; tf2[16]=(c>>8) as u8; tf2[17]=c as u8;
-        let _ = unsafe { super::e1000::global_mut().unwrap().send_frame(&frame[..14+tot]) };
+        let flen = if 14+tot < 60 { 60 } else { 14+tot };
+        let _ = unsafe { super::pktdrv::send_frame_direct(&frame[..flen]) };
     };
 
     // SYN
-    send(0x02, seq, 0, &[]); seq = seq.wrapping_add(1);
+    send(0x02, seq, 0, &[]);
+    seq = seq.wrapping_add(1);
     // wait SYN-ACK
     let mut got_synack=false;
     for _ in 0..300u32 {
-        if let Some(n)=unsafe { super::e1000::global_mut().unwrap().poll_rx_frame(&mut rx) } {
+        if let Some(n)=unsafe { super::pktdrv::poll_frame(&mut rx) } {
             if n>=54 && u16::from_be_bytes([rx[12],rx[13]])==0x0800 && rx[23]==6 {
                 let sport=u16::from_be_bytes([rx[34],rx[35]]); let dport=u16::from_be_bytes([rx[36],rx[37]]);
                 let flags=rx[47];
@@ -97,9 +113,8 @@ pub fn http_get(ip:[u8;4], port:u16, path:&str, out:&mut [u8]) -> Option<usize> 
     send(0x18, seq, ack, &req[..p]); seq = seq.wrapping_add(p as u32);
 
     let mut total=0usize;
-    let mut body_start: Option<usize> = None;
     for _ in 0..500u32 {
-        if let Some(n)=unsafe { super::e1000::global_mut().unwrap().poll_rx_frame(&mut rx) } {
+        if let Some(n)=unsafe { super::pktdrv::poll_frame(&mut rx) } {
             if n>=54 && u16::from_be_bytes([rx[12],rx[13]])==0x0800 && rx[23]==6 {
                 let sport=u16::from_be_bytes([rx[34],rx[35]]); let dport=u16::from_be_bytes([rx[36],rx[37]]);
                 if sport==port && dport==src_port {

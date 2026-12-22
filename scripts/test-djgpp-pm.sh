@@ -12,7 +12,9 @@ LINKS_EXE="${LINKS_EXE:-/home/administrador/Descargas/links-2.30.exe}"
 # rebuild ISO with djgpp_pm cmdline (isolated)
 KCMDLINE="mode=djgpp_pm" ./scripts/build.sh >/dev/null
 
-if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+if [ "${FORCE_TCG:-0}" = "1" ]; then
+  ACCEL=(-accel tcg,thread=multi -cpu max)
+elif [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
   ACCEL=(-accel kvm -cpu host)
 else
   ACCEL=(-accel tcg,thread=multi -cpu max)

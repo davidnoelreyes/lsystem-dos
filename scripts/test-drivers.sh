@@ -5,7 +5,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 [ -f build/rust-dos.iso ] && [ -f build/fat.img ] || ./scripts/build.sh
 
-if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL=(-accel kvm -cpu host); else ACCEL=(-accel tcg,thread=multi -cpu max); fi
+if [ "${FORCE_TCG:-0}" = "1" ]; then
+  ACCEL=(-accel tcg,thread=multi -cpu max)
+elif [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+  ACCEL=(-accel kvm -cpu host)
+else
+  ACCEL=(-accel tcg,thread=multi -cpu max)
+fi
 
 mkdir -p build
 # test disk images (1MB each)

@@ -7,7 +7,9 @@ cd "$ROOT"
 
 [ -f build/rust-dos.iso ] && [ -f build/fat.img ] || ./scripts/build.sh
 
-if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+if [ "${FORCE_TCG:-0}" = "1" ]; then
+    ACCEL=(-accel tcg,thread=multi)
+elif [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
     ACCEL=(-accel kvm -cpu host)
 else
     ACCEL=(-accel tcg,thread=multi)

@@ -3,14 +3,14 @@ use core::fmt::Write;
 
 pub fn run() {
     let mut s = crate::arch::serial::SerialPort::com1();
-    // Solo si hay e1000
-    let has = unsafe { crate::net::e1000::global_mut().is_some() };
-    if !has { let _ = writeln!(s, "[INFO] App Store: sin NIC e1000, omitido"); return; }
+    // Solo si hay alguna NIC activa (e1000, rtl8139 o virtio)
+    let has = unsafe { crate::net::e1000::global_mut().is_some() || crate::net::pktdrv::active_kind() != 0 };
+    if !has { let _ = writeln!(s, "[INFO] App Store: sin NIC activa, omitido"); return; }
 
     // Descargar catalog.json desde 10.0.2.2:18081 (hostfwd) o 8080
     let mut buf = [0u8; 8192];
     let mut got = None;
-    for port in [18081u16, 8080u16] {
+    for port in [8080u16, 18081u16] {
         if let Some(n) = super::http::http_get([10,0,2,2], port, "/catalog.json", &mut buf) {
             if n > 10 { got = Some((n, port)); break; }
         }

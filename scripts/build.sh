@@ -138,7 +138,7 @@ mcopy -i build/fat.img build/fat_root/FDOS/FDCONFIG.SYS ::/FDOS/FDCONFIG.SYS
 mcopy -i build/fat.img build/fat_root/FDOS/FDAUTO.BAT ::/FDOS/FDAUTO.BAT
 mdir -i build/fat.img :: | head -20
 
-echo "==> [3/4] Montando ISO arrancable con GRUB (Multiboot2, BIOS)"
+echo "==> [3/4] Montando ISO arrancable con GRUB (Multiboot2, BIOS/UEFI si disponible)"
 rm -rf build/iso
 mkdir -p build/iso/boot/grub
 cp "$KERNEL" build/iso/boot/rust-dos-kernel.elf
@@ -146,20 +146,26 @@ KCMDLINE="${KCMDLINE:-}"
 cat > build/iso/boot/grub/grub.cfg <<EOF
 set timeout=0
 set default=0
+set gfxmode=1024x768x32,1024x768,800x600x32,800x600,auto
 set gfxpayload=keep
-
-set timeout=0
-set default=0
-set gfxpayload=1024x768x32,1024x768,800x600,auto
+insmod all_video
+insmod gfxterm
+insmod video_bochs
+insmod video_cirrus
+terminal_output gfxterm
 
 menuentry "L-SYSTEM DOS" {
-    insmod all_video
-    insmod gfxterm
     multiboot2 /boot/rust-dos-kernel.elf ${KCMDLINE}
     boot
 }
 EOF
-grub-mkrescue -o build/rust-dos.iso build/iso >/dev/null 2>&1
+
+# BIOS (i386-pc) siempre; UEFI si los modulos estan instalados.
+GRUB_MODULES="multiboot2 normal all_video gfxterm video_bochs video_cirrus vbe vga biosdisk part_msdos part_gpt iso9660 linux echo test"
+if [ -d /usr/lib/grub/x86_64-efi ] || [ -d /usr/lib/grub/i386-efi ]; then
+    echo "  [+] grub-mkrescue incluira plataformas UEFI disponibles"
+fi
+grub-mkrescue -o build/rust-dos.iso --install-modules="$GRUB_MODULES" build/iso >/dev/null 2>&1
 
 echo "==> [4/4] Listo"
 ls -lh build/rust-dos.iso build/fat.img

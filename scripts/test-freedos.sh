@@ -6,7 +6,11 @@ cd "$(dirname "$0")/.."
 LOG=build/serial-freedos.log
 rm -f "$LOG"
 ACCEL=()
-if [ -e /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL=(-accel kvm); fi
+if [ "${FORCE_TCG:-0}" = "1" ]; then
+  ACCEL=(-accel tcg,thread=multi -cpu max)
+elif [ -e /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+  ACCEL=(-accel kvm)
+fi
 set +e
 timeout 90 qemu-system-x86_64 "${ACCEL[@]}" -m 256 -machine pc \
   -drive file=build/fat.img,format=raw,if=ide,index=0,media=disk \
