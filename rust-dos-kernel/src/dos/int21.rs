@@ -845,6 +845,8 @@ fn find_next_entry(state: &mut DosState) -> DosResult<DirEntry> {
     found.ok_or(ERR_NO_MORE)
 }
 
+pub fn vector_linear(n: u8) -> usize { unsafe { state().vectors[n as usize] as usize } }
+
 fn encode_far(value: usize, seg: &mut u64, off: &mut u16) {
     if value <= 0xFFFF {
         *seg = 0;
@@ -977,16 +979,26 @@ pub fn dispatch(regs: &mut Regs) {
             else if regs.al() == 1 { unsafe { BREAK_FLAG = regs.dl_byte()!=0; } ok(regs, 0); }
             else { ok(regs, 0); }
         }
-        0x44 => { // IOCTL (stub minimo)
-            regs.set_carry(false);
-            regs.set_ax(0);
-            regs.set_dx(0);
+        0x44 => { // IOCTL
+            let sub = regs.al();
+            let h = regs.bx();
+            match sub {
+                0x00 => { // get device info
+                    let dx: u16 = if h <= 4 { 0x80D3 } else { 0x0002 }; // CON (char, in/out) o unidad C:
+                    regs.set_dx(dx); regs.set_ax(dx); ok(regs, 0);
+                }
+                0x01 => { ok(regs, 0); } // set device info (ignorado)
+                0x06 | 0x07 => { regs.set_ax(0x00FF); ok(regs, 0); } // input/output status: listo
+                0x08 => { regs.set_ax(1); ok(regs, 0); } // block device: fijo
+                _ => { regs.set_ax(0); regs.set_dx(0); ok(regs, 0); }
+            }
         }
         0x35 => {
             let int_num = regs.al() as usize;
             let mut seg = 0u64;
             let mut off = 0u16;
-            encode_far(unsafe { state().vectors[int_num] } as usize, &mut seg, &mut off);
+            let vec = unsafe { state().vectors[int_num] } as usize;
+            if vec == 0 { seg = 0xFFFF; off = 0x0000; } else { encode_far(vec, &mut seg, &mut off); }
             regs.es = seg;
             regs.set_bx(off);
             ok(regs, 0);

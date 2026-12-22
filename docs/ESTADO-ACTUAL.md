@@ -7,6 +7,7 @@ Fecha de verificación: 2026-12-18 (smoke test OK).
 - Hito 2: INT 21h real (30h,2Ch,4Eh,3Dh/3Fh,3Ch/40h/3Fh,39h/3Bh,48h/4Ah/49h,25h/35h,36h), `C:\INT21.TXT` creado y leído.
 - Hito 3 base: PIC remapeado, PIT 100 Hz, PS/2 teclado+ratón (IRQ1/IRQ12), STI, escritorio gráfico activo, WM básico (ventanas/drag/foco/inicio/explorador FAT).
 - Hito 4 base: emulador 8086 ejecuta `.COM` (INT 21h AH=09h/4Ch); se crea `C:\EMU86.COM` en smoke.
+- Hito 4 ampliado: `.COM`/`.EXE` reales desde escritorio/Explorer/Terminal (apps `HELLO.COM`, `VERDOS.COM`, `CAT.COM`, `MZDEMO.EXE` ensambladas con nasm); INT 10h de texto, IVT emulada, PSP, ADC/SBB, MUL/DIV/IMUL/IDIV, LES/LDS, PUSHA/POPA, etc.
 - NTFS (extra): detección + listado raíz (solo lectura) verificado con imagen NTFS de prueba.
 
 ## Pendiente / siguiente incremento recomendado
