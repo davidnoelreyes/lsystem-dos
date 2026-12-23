@@ -40,6 +40,8 @@ static mut STORE_ITEMS: Option<Vec<StoreItem>> = None;
 static mut STORE_SEL: usize = 0;
 static mut STORE_FILTER: usize = 0; // 0 = Todo, 1..5 = START_CATS[i-1]
 static mut STORE_TOP: usize = 0;
+static mut PENDING_INSTALL: Option<(String, String, String, String)> = None;
+static mut PENDING_CATALOG: bool = false;
 const STORE_ROWS: usize = 8;
 const STORE_CHIPS: [&str; 6] = ["Todo", "Juegos", "Aplicaciones", "Herramientas", "Internet", "Multimedia"];
 
@@ -88,6 +90,9 @@ fn store_parse(body: &str, origen: &str) {
 
 fn store_load() {
     if unsafe { STORE_ITEMS.is_some() } { return; }
+    unsafe { PENDING_CATALOG = true; }
+    return;
+    #[allow(unreachable_code)]
     let mut buf = [0u8; 8192];
     match crate::net::store_selftest::fetch_catalog(&mut buf) {
         Some(n) => store_parse(core::str::from_utf8(&buf[..n]).unwrap_or(""), "del servidor"),
@@ -879,6 +884,30 @@ pub fn run(fb: &mut Framebuffer) -> ! {
             let mut sp=SerialPort::com1(); let _=write!(sp, "[GUI] tick={} i8042={:02X} pic1={:02X}\n", diag, st, pic1);
         }
         if diag%200==0 { webamp_tick(&mut webamp); if webamp.playing { need_redraw=true; } }
+        // tareas diferidas del Store (no bloquean el repintado previo)
+        if unsafe { PENDING_CATALOG } {
+            unsafe { PENDING_CATALOG = false; }
+            let mut buf = [0u8; 8192];
+            match crate::net::store_selftest::fetch_catalog(&mut buf) {
+                Some(n) => store_parse(core::str::from_utf8(&buf[..n]).unwrap_or(""), "del servidor"),
+                None => { unsafe { STORE_MSG = Some(String::from("Sin red: catalogo no disponible")); } }
+            }
+            need_redraw = true;
+        }
+        if let Some((id, name, category, url)) = unsafe { PENDING_INSTALL.take() } {
+            let nfiles = crate::net::store_selftest::install_package(&id, &name, &category, &url);
+            if nfiles > 0 {
+                unsafe { STORE_PROGRESS = 100; }
+                fs.status = format!("Instalado {} ({} archivos)", id, nfiles);
+                shortcuts_load();
+                let mut sp=SerialPort::com1(); let _=write!(sp, "[OK] Store GUI: paquete instalado\n");
+            } else {
+                unsafe { STORE_PROGRESS = 0; }
+                fs.status = String::from("Error de instalacion (red)");
+            }
+            need_redraw = true;
+        }
+
         // sesion DOS interactiva: una rodaja por frame
         if crate::dos::emu86::session_active() {
             crate::dos::gui_capture_start();
@@ -1083,17 +1112,8 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                                     match item {
                                         Some((id, name, category, url)) if !url.is_empty() => {
                                             fs.status = String::from("Instalando paquete...");
-                                            unsafe { STORE_PROGRESS = 10; }
-                                            let nfiles = crate::net::store_selftest::install_package(&id, &name, &category, &url);
-                                            if nfiles > 0 {
-                                                unsafe { STORE_PROGRESS = 100; }
-                                                fs.status = format!("Instalado {} ({} archivos)", id, nfiles);
-                                                shortcuts_load();
-                                                let mut sp=SerialPort::com1(); let _=write!(sp, "[OK] Store GUI: paquete instalado\n");
-                                            } else {
-                                                unsafe { STORE_PROGRESS = 0; }
-                                                fs.status = String::from("Error de instalacion (red)");
-                                            }
+                                            unsafe { STORE_PROGRESS = 10; PENDING_INSTALL = Some((id, name, category, url)); }
+                                            need_redraw = true;
                                         }
                                         _ => { fs.status = String::from("Selecciona una app"); }
                                     }
