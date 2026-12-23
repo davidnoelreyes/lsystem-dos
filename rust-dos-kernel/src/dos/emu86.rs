@@ -731,6 +731,44 @@ impl Cpu8086 {
                         self.cx = (((c & 0xFF) as u16) << 8) | ((((c >> 8) & 0x03) as u16) << 6) | ((spt as u16) & 0x3F);
                         self.dx = (((heads - 1) as u16) << 8) | 0x01;
                     }
+                    0x41 => { // extensions present
+                        if self.bx == 0x55AA {
+                            self.bx = 0xAA55;
+                            self.ax = (self.ax & 0x00FF) | 0x3000; // EDD 3.0
+                            self.cx = (self.cx & 0xFF00) | 0x0001; // fixed disk access
+                            self.flags &= !1;
+                        } else { status = 0x01; }
+                    }
+                    0x42 | 0x43 => { // extended read/write (DAP en DS:SI)
+                        let dap = (((self.ds as usize) << 4) + self.si as usize) & 0xFFFFF;
+                        let count = u16::from_le_bytes([mem[dap + 2], mem[(dap + 3) & 0xFFFFF]]) as u32;
+                        let off = u16::from_le_bytes([mem[(dap + 4) & 0xFFFFF], mem[(dap + 5) & 0xFFFFF]]);
+                        let seg = u16::from_le_bytes([mem[(dap + 6) & 0xFFFFF], mem[(dap + 7) & 0xFFFFF]]);
+                        let lba = u64::from_le_bytes([mem[(dap + 8) & 0xFFFFF], mem[(dap + 9) & 0xFFFFF], mem[(dap + 10) & 0xFFFFF], mem[(dap + 11) & 0xFFFFF], mem[(dap + 12) & 0xFFFFF], mem[(dap + 13) & 0xFFFFF], mem[(dap + 14) & 0xFFFFF], mem[(dap + 15) & 0xFFFFF]]);
+                        let buf_addr = (((seg as usize) << 4) + off as usize) & 0xFFFFF;
+                        for i in 0..count {
+                            if ah == 0x42 {
+                                let mut sb = [0u8; 512];
+                                if crate::dos::int21::read_disk_raw(lba + i as u64, &mut sb).is_err() { status = 0x04; break; }
+                                for k in 0..512 { mem[(buf_addr + (i as usize) * 512 + k) & 0xFFFFF] = sb[k]; }
+                            } else {
+                                let mut sb = [0u8; 512];
+                                for k in 0..512 { sb[k] = mem[(buf_addr + (i as usize) * 512 + k) & 0xFFFFF]; }
+                                if crate::dos::int21::write_disk_raw(lba + i as u64, &sb).is_err() { status = 0x0A; break; }
+                            }
+                        }
+                    }
+                    0x48 => { // enhanced drive parameters
+                        let buf = (((self.ds as usize) << 4) + self.si as usize) & 0xFFFFF;
+                        let total = unsafe { crate::dos::int21::disk_total_sectors() } as u32;
+                        let cyls = (total / (63 * 16)).max(1);
+                        let w = |mem: &mut [u8; MEM_SIZE], a: usize, v: u16| { mem[a] = v as u8; mem[(a + 1) & 0xFFFFF] = (v >> 8) as u8; };
+                        w(mem, buf, 26);
+                        w(mem, (buf + 2) & 0xFFFFF, 0x0002); // geometria valida
+                        w(mem, (buf + 4) & 0xFFFFF, cyls as u16);
+                        w(mem, (buf + 6) & 0xFFFFF, 16);
+                        w(mem, (buf + 8) & 0xFFFFF, 63);
+                    }
                     0x02 | 0x03 => { // leer / escribir sectores
                         let count = (self.ax & 0xFF) as u32;
                         let cyl = (((self.cx & 0xC0) as u32) >> 6) | (((self.cx >> 8) as u32) << 2);

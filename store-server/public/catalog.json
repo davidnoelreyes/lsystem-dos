@@ -3,6 +3,19 @@
   "version": 1,
   "packages": [
     {
+      "id": "eddtest",
+      "name": "EDD Disk Test",
+      "version": "1.0",
+      "category": "Herramientas",
+      "arch": "emu86",
+      "install_dir": "C:\\APPS\\Herramientas\\eddtest",
+      "executable": "EDDTEST.COM",
+      "args": "",
+      "size_bytes": 1050,
+      "sha256": "182836b1a2a7e42c31addf1a18c2db06abd2cce037eb9ecd81a444f72d14d7c4",
+      "download_url": "/packages/eddtest-1.0.zip"
+    },
+    {
       "id": "verdos",
       "name": "VERDOS Demo",
       "version": "1.0",

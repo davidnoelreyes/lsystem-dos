@@ -99,7 +99,24 @@ pub fn inject_scancode(sc: u8) {
 }
 
 pub fn mouse_state() -> MouseState { without_interrupts(|| unsafe { MOUSE }) }
-pub fn mouse_take_changed() -> bool { MOUSE_CHANGED.swap(false, Ordering::Relaxed) }
+static mut BTN_Q: [u8; 16] = [0; 16];
+static mut BTN_H: usize = 0;
+static mut BTN_T: usize = 0;
+
+fn btn_push(b: u8) { unsafe { let n = (BTN_H + 1) % 16; if n != BTN_T { BTN_Q[BTN_H] = b; BTN_H = n; } } }
+
+/// Consume el siguiente estado de botones pendiente (no se pierden clicks).
+pub fn mouse_take_changed() -> bool {
+    let had = MOUSE_CHANGED.swap(false, Ordering::Relaxed);
+    let ev = without_interrupts(|| unsafe {
+        if BTN_T != BTN_H {
+            MOUSE.buttons = BTN_Q[BTN_T];
+            BTN_T = (BTN_T + 1) % 16;
+            true
+        } else { false }
+    });
+    had || ev
+}
 
 pub fn inject_mouse(dx: i32, dy: i32, buttons: u8) {
     without_interrupts(|| unsafe {
@@ -199,7 +216,9 @@ unsafe fn apply_mouse_packet(packet: [u8; 3]) {
     if flags & 0x20 != 0 { dy -= 256; }
     MOUSE.x = (MOUSE.x + dx).clamp(0, 1279);
     MOUSE.y = (MOUSE.y - dy).clamp(0, 719);
-    MOUSE.buttons = flags & 0x07;
+    let newb = flags & 0x07;
+    let last = if BTN_T != BTN_H { BTN_Q[(BTN_H + 15) % 16] } else { MOUSE.buttons };
+    if newb != last { btn_push(newb); }
     MOUSE_CHANGED.store(true, Ordering::Relaxed);
 }
 
