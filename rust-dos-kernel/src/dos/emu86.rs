@@ -364,6 +364,45 @@ impl Cpu8086 {
             if status != 0 { self.flags |= 1; } else { self.flags &= !1; }
             return;
         }
+        // INT 33h (mouse DOS) sobre el raton PS/2 real
+        if num == 0x33 {
+            let ax = self.ax;
+            match ax {
+                0x0000 => { self.ax = 0xFFFF; self.bx = 2; } // reset: raton presente, 2 botones
+                0x0003 => { // get position + buttons
+                    let ms = crate::drivers::ps2::mouse_state();
+                    self.cx = ms.x as u16; self.dx = ms.y as u16; self.bx = ms.buttons as u16;
+                }
+                0x0004 => { // set position
+                    let ms = crate::drivers::ps2::mouse_state();
+                    let dx = self.cx as i32 - ms.x; // CX = x
+                    let dy = self.dx as i32 - ms.y; // DX = y
+                    crate::drivers::ps2::inject_mouse(dx, dy, ms.buttons);
+                }
+                0x0005 | 0x0006 => { // button press/release info
+                    let ms = crate::drivers::ps2::mouse_state();
+                    self.bx = ms.buttons as u16; self.ax = if ms.buttons != 0 { 1 } else { 0 };
+                }
+                0x0007 | 0x0008 => {} // min/max: ignorado
+                0x000B => { // read motion counters (usamos posicion actual)
+                    let ms = crate::drivers::ps2::mouse_state();
+                    self.cx = ms.x as u16; self.dx = ms.y as u16;
+                }
+                _ => {}
+            }
+            return;
+        }
+        // INT 2Fh (multiplexor DOS)
+        if num == 0x2F {
+            match self.ax {
+                0x1600 => { self.ax = 0x1600; } // Windows no presente (AL=0)
+                0x1680 => { self.ax = 0x1680; } // liberar timeslice: hecho (AL=0)
+                0x1687 => { self.ax = 0x1687; } // sin host DPMI en modo real (AL=0)
+                0x4300 => { self.ax = 0x4300; } // sin XMS (AL=0)
+                _ => {}
+            }
+            return;
+        }
         // INT 16h (keyboard BIOS)
         if num == 0x16 {
             let ah = (self.ax >> 8) as u8;

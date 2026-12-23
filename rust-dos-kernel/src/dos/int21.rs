@@ -1697,6 +1697,9 @@ pub fn dispatch(regs: &mut Regs) {
             write_mem_abs(addr, &info);
             regs.set_bx(1); ok(regs, 1);
         }
+        0x5F => fail(regs, 0x53), // redireccionador de red no instalado
+        0x64 | 0x6B | 0x80 | 0x81 | 0x82 => fail(regs, ERR_FUNC),
+        0xA0..=0xAA | 0xFA..=0xFF => fail(regs, 0x53), // red no instalada
         0x47 => {
             // GET CWD (DL=drive, DS:SI=64-byte buffer)
             let s = unsafe { state() };

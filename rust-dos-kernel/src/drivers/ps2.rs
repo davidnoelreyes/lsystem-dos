@@ -327,6 +327,9 @@ pub fn init() {
     // Desenmascarar IRQ1 (teclado) e IRQ2 (cascada) en PIC maestro
     let mask = unsafe { inb(0x21) } & !0x06;
     unsafe { outb(0x21, mask); }
+    // IRQ12 (raton) esta en el PIC esclavo: desenmascarar bit 4
+    let mask2 = unsafe { inb(0xA1) } & !0x10;
+    unsafe { outb(0xA1, mask2); }
 
     // Log config final
     controller_cmd(0x20);
