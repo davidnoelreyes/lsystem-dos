@@ -32,6 +32,42 @@ static mut THEME_BG: u32 = 0xFFF3F4F8;
 static mut THEME_FG: u32 = 0xFF202020;
 static mut STORE_PROGRESS: u32 = 0;
 static mut SHELL_ENV: Option<crate::dos::freecom::env::Env> = None;
+
+struct StoreItem { id: String, name: String, version: String, url: String }
+static mut STORE_ITEMS: Option<Vec<StoreItem>> = None;
+static mut STORE_SEL: usize = 0;
+static mut STORE_MSG: Option<String> = None;
+
+fn store_field(chunk: &str, key: &str) -> String {
+    match chunk.find(key) {
+        Some(i) => {
+            let rest = &chunk[i + key.len()..];
+            String::from(rest.split('"').next().unwrap_or(""))
+        }
+        None => String::new(),
+    }
+}
+
+/// Carga el catalogo real del servidor del Store (una vez).
+fn store_load() {
+    if unsafe { STORE_ITEMS.is_some() } { return; }
+    let mut buf = [0u8; 8192];
+    match crate::net::store_selftest::fetch_catalog(&mut buf) {
+        Some(n) => {
+            let body = core::str::from_utf8(&buf[..n]).unwrap_or("");
+            let mut items: Vec<StoreItem> = Vec::new();
+            for chunk in body.split("\"id\": \"").skip(1) {
+                let id = String::from(chunk.split('"').next().unwrap_or(""));
+                let name = store_field(chunk, "\"name\": \"");
+                let version = store_field(chunk, "\"version\": \"");
+                let url = store_field(chunk, "\"download_url\": \"");
+                items.push(StoreItem { id, name, version, url });
+            }
+            unsafe { STORE_MSG = Some(format!("Catalogo del servidor: {} paquetes", items.len())); STORE_ITEMS = Some(items); }
+        }
+        None => { unsafe { STORE_MSG = Some(String::from("Sin red: catalogo no disponible")); } }
+    }
+}
 static mut ICONS: [(i32,i32);9] = [(24,24),(24,96),(24,168),(24,240),(24,312),(24,384),(24,520),(120,520),(216,520)];
 static FILE_ICONS: [&str;3] = ["HELLO.COM","VERDOS.COM","MZDEMO.EXE"];
 static mut DRAG_ICON: Option<(usize,i32,i32)> = None;
@@ -355,14 +391,26 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
                 let (bg,fg,accent,p) = unsafe { (THEME_BG, THEME_FG, THEME_ACCENT, STORE_PROGRESS) };
                 grfx2::rectfill(buf, c.x,c.y,c.w,c.h, bg);
                 draw_text_ascii(buf, c.x+10, c.y+10, "L-SYSTEM Store", accent);
-                draw_text_ascii(buf, c.x+10, c.y+34, "Links (Browser) - disponible", fg);
-                draw_text_ascii(buf, c.x+10, c.y+54, "Paquete demo: PKGINFO/README", fg);
+                match unsafe { STORE_ITEMS.as_ref() } {
+                    Some(v) => {
+                        let sel = unsafe { STORE_SEL };
+                        for (i, it) in v.iter().enumerate().take(6) {
+                            let ry = c.y + 36 + (i as i32) * 48;
+                            if i == sel { grfx2::rectfill(buf, c.x+6, ry-2, c.w-12, 46, rgb(0xC8,0xDC,0xF8)); }
+                            ozd::draw_icon(buf, c.x+10, ry, false);
+                            draw_text_ascii(buf, c.x+66, ry+4, &it.name, fg);
+                            draw_text_ascii(buf, c.x+66, ry+22, &format!("v{}  [{}]", it.version, it.id), rgb(0x60,0x60,0x60));
+                        }
+                    }
+                    None => { draw_text_ascii(buf, c.x+10, c.y+40, "Cargando catalogo del servidor...", fg); }
+                }
                 grfx2::rectfill(buf, c.x+12, c.y+c.h-52, 148, 24, accent);
-                draw_text_ascii(buf, c.x+20, c.y+c.h-47, "Instalar ZIP", rgb(0xFF,0xFF,0xFF));
+                draw_text_ascii(buf, c.x+20, c.y+c.h-47, "Instalar", rgb(0xFF,0xFF,0xFF));
                 grfx2::rectfill(buf, c.x+170, c.y+c.h-48, 240, 16, rgb(0xD8,0xD8,0xD8));
                 grfx2::rectfill(buf, c.x+170, c.y+c.h-48, ((240*p.min(100))/100) as i32, 16, accent);
                 draw_text_ascii(buf, c.x+420, c.y+c.h-48, &format!("{}%", p.min(100)), fg);
-                draw_text_ascii(buf, c.x+12, c.y+c.h-24, &fs.status, fg);
+                let msg = unsafe { STORE_MSG.as_deref() }.unwrap_or("");
+                draw_text_ascii(buf, c.x+12, c.y+c.h-24, &format!("{} {}", fs.status, msg), fg);
             }
             App::Config => {
                 let (bg,fg,accent) = unsafe { (THEME_BG, THEME_FG, THEME_ACCENT) };
@@ -422,11 +470,16 @@ fn glyph(ch:u8)->[u8;8]{
     }
 }
 unsafe fn draw_text_ascii(buf:&mut OzoneBuffer, x:i32, y:i32, s:&str, color:u32) {
+    // fuente completa 8x16 del kernel (CP437): convierte Unicode -> CP437
     let mut cx=x;
-    for &ch in s.as_bytes().iter().take(120) {
-        let g=glyph(ch);
-        for (ry,row) in g.iter().enumerate() {
-            for rx in 0..8 { if (row>>(7-rx))&1==1 { grfx2::put_pixel(buf, cx+rx, y+ry as i32, color); } }
+    for ch in s.chars().take(120) {
+        let ch = crate::input::keymap::char_to_cp437_byte(ch);
+        let base = (ch as usize) * 16;
+        for ry in 0..16usize {
+            let row = crate::font::FONT_DATA[base + ry];
+            for rx in 0..8 {
+                if (row >> (7 - rx)) & 1 == 1 { grfx2::put_pixel(buf, cx + rx as i32, y + ry as i32, color); }
+            }
         }
         cx+=8;
         if cx+8 >= buf.width { break; }
@@ -557,7 +610,7 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                             let dbl = match unsafe{LAST_DESK_CLICK} { Some((lx,ly,lt)) => (lx-mx).abs()<6 && (ly-my).abs()<6 && now.wrapping_sub(lt)<60 && unsafe{DRAG_ICON.is_none()}, None=>false };
                             unsafe{ LAST_DESK_CLICK = Some((mx,my,now)); DRAG_ICON = Some((ii, mx-ICONS[ii].0, my-ICONS[ii].1)); }
                             if dbl {
-                                if ii<6 { unsafe{ WINS[ii].visible=true; bring_front(ii); if ii==1 { ls_into(&mut fs); } } }
+                                if ii<6 { unsafe{ WINS[ii].visible=true; bring_front(ii); if ii==1 { ls_into(&mut fs); } if ii==2 { store_load(); } } }
                                 else { unsafe{ WINS[0].visible=true; bring_front(0); } run_dos_file(FILE_ICONS[ii-6], &mut term); }
                                 unsafe{ DRAG_ICON=None; }
                                 need_redraw = true;
@@ -622,43 +675,29 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                                 for (bi,lab) in labels.iter().enumerate(){ let bx=c.x+10+(bi as i32)*72; if mx>=bx && mx<=bx+64 && my>=c.y+80 && my<=c.y+106 { webamp_action(&mut webamp, lab); break; } }
                             } else if WINS[i].app==App::Store {
                                 let c=g.client_rect();
-                                // boton Instalar ZIP
-                                                                if mx>=c.x+12 && mx<=c.x+160 && my>=c.y+c.h-52 && my<=c.y+c.h-28 {
-                                    fs.status = String::from("Descargando e instalando...");
-                                    unsafe { STORE_PROGRESS = 10; }
-                                    // 1) intento real por red (catalog + ZIP via HTTP)
-                                    let nfiles = crate::net::store_selftest::install_from_network();
-                                    if nfiles > 0 {
-                                        unsafe { STORE_PROGRESS = 100; }
-                                        fs.status = format!("Instalado en C:\\APPS\\STORE ({} archivos desde red)", nfiles);
-                                        let mut sp=SerialPort::com1(); let _=write!(sp, "[OK] Store GUI: paquete instalado desde red\n");
-                                    } else {
-                                    let _ = crate::dos::int21::chdir_simple(b"\\");
-                                    let _ = crate::dos::int21::mkdir_cwd(b"APPS"); unsafe { STORE_PROGRESS = 30; }
-                                    let _ = crate::dos::int21::chdir_simple(b"APPS");
-                                    let _ = crate::dos::int21::mkdir_cwd(b"STORE"); unsafe { STORE_PROGRESS = 50; }
-                                    let _ = crate::dos::int21::chdir_simple(b"STORE");
-                                    let mut zipbuf=[0u8;16384]; let mut files=0usize;
-                                    let _ = crate::dos::int21::chdir_simple(b"\\");
-                                    if let Ok(n)=crate::dos::int21::read_file_cwd(b"PKG.ZIP", &mut zipbuf) {
-                                        let _ = crate::dos::int21::chdir_simple(b"APPS");
-                                        let _ = crate::dos::int21::chdir_simple(b"STORE");
-                                        unsafe { STORE_PROGRESS = 70; }
-                                        files = crate::net::store_selftest::extract_zip_bytes_to_cwd(&zipbuf[..n]);
-                                    } else {
-                                        let _ = crate::dos::int21::chdir_simple(b"APPS");
-                                        let _ = crate::dos::int21::chdir_simple(b"STORE");
-                                    }
-                                    unsafe { STORE_PROGRESS = 90; }
-                                    if files == 0 {
-                                        fs.status = String::from("Error: sin PKG.ZIP local y sin red");
-                                        unsafe { STORE_PROGRESS = 0; }
-                                    } else {
-                                        unsafe { STORE_PROGRESS = 100; }
-                                        fs.status = format!("Instalado en C:\\APPS\\STORE ({} archivos local)", files);
-                                        let mut sp=SerialPort::com1(); let _=core::fmt::Write::write_str(&mut sp, "[OK] Store: paquete instalado en C:\\APPS\\STORE (local)\n");
-                                    }
-                                    let _ = crate::dos::int21::chdir_simple(b"\\");
+                                // seleccion de fila del catalogo
+                                if mx>=c.x+6 && mx<=c.x+c.w-6 && my>=c.y+36 && my<=c.y+36+6*48 {
+                                    let idx=((my-(c.y+36))/48) as usize;
+                                    if unsafe { STORE_ITEMS.as_ref().map(|v| idx < v.len()).unwrap_or(false) } { unsafe { STORE_SEL = idx; } }
+                                }
+                                // boton Instalar (paquete seleccionado)
+                                if mx>=c.x+12 && mx<=c.x+160 && my>=c.y+c.h-52 && my<=c.y+c.h-28 {
+                                    let url = unsafe { STORE_ITEMS.as_ref().and_then(|v| v.get(STORE_SEL)).map(|it| it.url.clone()) };
+                                    match url {
+                                        Some(url) if !url.is_empty() => {
+                                            fs.status = String::from("Instalando paquete...");
+                                            unsafe { STORE_PROGRESS = 10; }
+                                            let nfiles = crate::net::store_selftest::install_package(&url);
+                                            if nfiles > 0 {
+                                                unsafe { STORE_PROGRESS = 100; }
+                                                fs.status = format!("Instalado en C:\\APPS\\STORE ({} archivos)", nfiles);
+                                                let mut sp=SerialPort::com1(); let _=write!(sp, "[OK] Store GUI: paquete instalado desde red\n");
+                                            } else {
+                                                unsafe { STORE_PROGRESS = 0; }
+                                                fs.status = String::from("Error de instalacion (red o paquete)");
+                                            }
+                                        }
+                                        _ => { fs.status = String::from("Selecciona un paquete del catalogo"); }
                                     }
                                 }
                             }

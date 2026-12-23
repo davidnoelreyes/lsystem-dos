@@ -75,15 +75,49 @@ pub fn run() {
     }
 }
 
+/// Inicializa NIC + DHCP si hace falta.
+pub fn ensure_nic() {
+    if unsafe { super::pktdrv::active_kind() } == 0 {
+        let mut s = crate::arch::serial::SerialPort::com1();
+        let _ = writeln!(s, "[INFO] Store GUI: inicializando NIC...");
+        super::selftest::run_e1000_dhcp_test();
+    }
+}
+
+/// Descarga catalog.json del servidor del Store.
+pub fn fetch_catalog(out: &mut [u8]) -> Option<usize> {
+    ensure_nic();
+    super::http::http_get([10,0,2,2], 8080, "/catalog.json", out).filter(|&n| n > 10)
+}
+
+/// Descarga e instala un paquete por URL en C:\APPS\STORE. Devuelve archivos extraidos.
+pub fn install_package(url: &str) -> usize {
+    let mut s = crate::arch::serial::SerialPort::com1();
+    ensure_nic();
+    static mut ZBUF: [u8; 64*1024] = [0; 64*1024];
+    let zip = unsafe { &mut *core::ptr::addr_of_mut!(ZBUF) };
+    let zn = match super::http::http_get([10,0,2,2], 8080, url, zip) {
+        Some(n) if n > 30 => n,
+        _ => { let _ = writeln!(s, "[WARN] Store GUI: no se pudo descargar {}", url); return 0; }
+    };
+    let _ = writeln!(s, "[OK] Store GUI: paquete descargado ({} bytes) {}", zn, url);
+    let _ = crate::dos::int21::chdir_simple(b"\\");
+    let _ = crate::dos::int21::mkdir_cwd(b"APPS");
+    let _ = crate::dos::int21::chdir_simple(b"APPS");
+    let _ = crate::dos::int21::mkdir_cwd(b"STORE");
+    let _ = crate::dos::int21::chdir_simple(b"STORE");
+    let files = extract_zip_store(&zip[..zn]);
+    if files > 0 { let _ = crate::dos::int21::write_text_cwd(b"STORE.LNK", b"..\\STORE\\README.TXT\r\n"); }
+    let _ = crate::dos::int21::chdir_simple(b"\\");
+    let _ = writeln!(s, "[OK] Store GUI: {} archivos instalados en C:\\APPS\\STORE", files);
+    files
+}
+
 /// Descarga catalog.json + primer paquete por HTTP (10.0.2.2:8080) y lo instala
 /// en C:\APPS\STORE. Devuelve el numero de archivos extraidos (0 si falla).
 pub fn install_from_network() -> usize {
     let mut s = crate::arch::serial::SerialPort::com1();
-    // Si no hay NIC activa (modo GUI normal), inicializarla + DHCP ahora.
-    if unsafe { super::pktdrv::active_kind() } == 0 {
-        let _ = writeln!(s, "[INFO] Store GUI: inicializando NIC...");
-        super::selftest::run_e1000_dhcp_test();
-    }
+    ensure_nic();
     let mut cat = [0u8; 8192];
     let cn = match super::http::http_get([10,0,2,2], 8080, "/catalog.json", &mut cat) {
         Some(n) if n > 10 => n,
