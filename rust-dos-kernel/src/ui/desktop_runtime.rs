@@ -572,6 +572,17 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
     let mut active: [&str;6] = ["";6]; let mut an=0usize;
     for idx in 0..6 { let i=Z[idx]; let w=WINS[i]; if w.visible || unsafe{MINIMIZED[i]} { active[an]=labels[w.app as usize]; an+=1; } }
     ozd::draw_taskbar(buf, &theme, buf.width, buf.height, START_OPEN, &active[..an]);
+    { // etiquetas de los botones de la barra de tareas (mismo layout que draw_taskbar)
+        let y = buf.height - 40;
+        let mut tx = 104i32;
+        for idx in 0..6 {
+            let i = Z[idx];
+            if !(unsafe{ WINS[i].visible } || unsafe{ MINIMIZED[i] }) { continue; }
+            if tx >= buf.width - 180 { break; }
+            draw_text_ascii(buf, tx + 8, y + 10, labels[WINS[i].app as usize], rgb(0x20,0x20,0x20));
+            tx += 116;
+        }
+    }
     { // reloj en la barra de tareas
         let r = crate::drivers::rtc::read();
         let hh = ((r.hour as i32 + unsafe { TZ_OFF }) % 24 + 24) % 24;

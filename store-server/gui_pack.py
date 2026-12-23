@@ -4,7 +4,6 @@ import json
 import zipfile
 import configparser
 import io
-import shutil
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
@@ -40,7 +39,6 @@ def convert_icon_48x48(icon_path: Path, dest_png: Path):
         )
     with Image.open(icon_path) as img:
         img = img.convert("RGBA")
-        # NEAREST mantiene el pixel art nítido sin borrosidad; cambia a LANCZOS si usas logos HD
         img_resized = img.resize((48, 48), Image.Resampling.NEAREST)
         dest_png.parent.mkdir(parents=True, exist_ok=True)
         img_resized.save(dest_png, format="PNG")
@@ -103,7 +101,6 @@ def build_package(
     if icon_arc_name:
         meta["icon"] = icon_arc_name
 
-    # ZIP STORE/DEFLATE (no Zip64)
     with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_STORED, allowZip64=False) as z:
         z.writestr('APPINFO.INI', make_appinfo(meta))
         if public_icon_path and icon_arc_name:
@@ -150,7 +147,7 @@ class PackagerGUI(tk.Tk):
             "id": tk.StringVar(),
             "name": tk.StringVar(),
             "version": tk.StringVar(value="1.0"),
-            "category": tk.StringVar(value="Games"),
+            "category": tk.StringVar(value="Juegos"),
             "arch": tk.StringVar(value="emu86"),
             "install_dir": tk.StringVar(value="C:\\GAMES\\"),
             "executable": tk.StringVar(),
@@ -159,9 +156,11 @@ class PackagerGUI(tk.Tk):
             "catalog": tk.StringVar(value="public/catalog.json"),
             "outdir": tk.StringVar(value="public/packages"),
             "icons_outdir": tk.StringVar(value="public/icons"),
+            "delete_files": tk.BooleanVar(value=True),
         }
 
         self._build_ui()
+        self._refresh_catalog_list()
 
     def _build_ui(self):
         frm = ttk.Frame(self)
@@ -172,14 +171,14 @@ class PackagerGUI(tk.Tk):
         row = self._add_entry_row(frm, row, "ID del paquete (ej. heretic):", self.vars["id"])
         row = self._add_entry_row(frm, row, "Nombre visible:", self.vars["name"])
         row = self._add_entry_row(frm, row, "Versión:", self.vars["version"])
-        row = self._add_combo_row(frm, row, "Categoría:", self.vars["category"], ["Juegos", "Aplicaciones", "Herramientas", "Internet",  "Multimedia"])
+        row = self._add_combo_row(frm, row, "Categoría:", self.vars["category"], ["Juegos", "Aplicaciones", "Herramientas", "Internet", "Multimedia"])
         row = self._add_combo_row(frm, row, "Arquitectura:", self.vars["arch"], ["emu86", "djgpp_pm"])
         row = self._add_entry_row(frm, row, "Directorio instalación DOS:", self.vars["install_dir"])
         row = self._add_exe_row(frm, row, "Ejecutable principal:", self.vars["executable"])
         row = self._add_entry_row(frm, row, "Argumentos (opcional):", self.vars["args"])
         row = self._add_path_row(frm, row, "Icono (auto 48x48 PNG):", self.vars["icon"], self._browse_icon)
 
-        ttk.Separator(frm, orient="horizontal").grid(row=row, column=0, columnspan=3, sticky="ew", pady=10)
+        ttk.Separator(frm, orient="horizontal").grid(row=row, column=0, columnspan=3, sticky="ew", pady=8)
         row += 1
 
         row = self._add_path_row(frm, row, "Archivo catalog.json:", self.vars["catalog"], self._browse_catalog)
@@ -187,36 +186,70 @@ class PackagerGUI(tk.Tk):
         row = self._add_path_row(frm, row, "Carpeta salida Iconos:", self.vars["icons_outdir"], lambda: self._browse_dir(self.vars["icons_outdir"]))
 
         btn_frame = ttk.Frame(frm)
-        btn_frame.grid(row=row, column=0, columnspan=3, pady=(14, 6), sticky="e")
+        btn_frame.grid(row=row, column=0, columnspan=3, pady=(10, 6), sticky="e")
 
         ttk.Button(btn_frame, text="Limpiar", command=self._clear).pack(side="left", padx=(0, 8))
         ttk.Button(btn_frame, text="Empaquetar y Registrar", command=self._run).pack(side="left")
         row += 1
 
-        self.log_box = tk.Text(frm, height=5, width=68, state="disabled", bg="#1e1e1e", fg="#d4d4d4", font=("Monospace", 9))
-        self.log_box.grid(row=row, column=0, columnspan=3, pady=(6, 0))
+        # Sección: Gestión del catálogo existente
+        cat_box = ttk.LabelFrame(frm, text="Paquetes registrados en catalog.json", padding=8)
+        cat_box.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(6, 6))
+        row += 1
+
+        cols = ("id", "name", "version", "category")
+        self.tree = ttk.Treeview(cat_box, columns=cols, show="headings", height=5)
+        self.tree.heading("id", text="ID")
+        self.tree.heading("name", text="Nombre")
+        self.tree.heading("version", text="Versión")
+        self.tree.heading("category", text="Categoría")
+
+        self.tree.column("id", width=110)
+        self.tree.column("name", width=180)
+        self.tree.column("version", width=70, anchor="center")
+        self.tree.column("category", width=110)
+        self.tree.grid(row=0, column=0, columnspan=2, sticky="ew")
+
+        scroll = ttk.Scrollbar(cat_box, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        scroll.grid(row=0, column=2, sticky="ns")
+
+        cat_actions = ttk.Frame(cat_box)
+        cat_actions.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+
+        ttk.Checkbutton(
+            cat_actions,
+            text="Borrar también archivos (.zip y .png)",
+            variable=self.vars["delete_files"],
+        ).pack(side="left")
+
+        ttk.Button(cat_actions, text="Eliminar seleccionado", command=self._delete_selected).pack(side="right", padx=(6, 0))
+        ttk.Button(cat_actions, text="Recargar lista", command=self._refresh_catalog_list).pack(side="right")
+
+        self.log_box = tk.Text(frm, height=4, width=68, state="disabled", bg="#1e1e1e", fg="#d4d4d4", font=("Monospace", 9))
+        self.log_box.grid(row=row, column=0, columnspan=3, pady=(4, 0))
 
     def _add_entry_row(self, parent, row, label, var):
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=3, padx=(0, 8))
-        ttk.Entry(parent, textvariable=var, width=42).grid(row=row, column=1, columnspan=2, sticky="ew", pady=3)
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=2, padx=(0, 8))
+        ttk.Entry(parent, textvariable=var, width=42).grid(row=row, column=1, columnspan=2, sticky="ew", pady=2)
         return row + 1
 
     def _add_combo_row(self, parent, row, label, var, values):
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=3, padx=(0, 8))
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=2, padx=(0, 8))
         cb = ttk.Combobox(parent, textvariable=var, values=values, width=40)
-        cb.grid(row=row, column=1, columnspan=2, sticky="ew", pady=3)
+        cb.grid(row=row, column=1, columnspan=2, sticky="ew", pady=2)
         return row + 1
 
     def _add_path_row(self, parent, row, label, var, cmd):
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=3, padx=(0, 8))
-        ttk.Entry(parent, textvariable=var, width=34).grid(row=row, column=1, sticky="ew", pady=3)
-        ttk.Button(parent, text="Examinar...", command=cmd, width=11).grid(row=row, column=2, padx=(6, 0), pady=3)
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=2, padx=(0, 8))
+        ttk.Entry(parent, textvariable=var, width=34).grid(row=row, column=1, sticky="ew", pady=2)
+        ttk.Button(parent, text="Examinar...", command=cmd, width=11).grid(row=row, column=2, padx=(6, 0), pady=2)
         return row + 1
 
     def _add_exe_row(self, parent, row, label, var):
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=3, padx=(0, 8))
-        ttk.Entry(parent, textvariable=var, width=34).grid(row=row, column=1, sticky="ew", pady=3)
-        ttk.Button(parent, text="Elegir EXE", command=self._browse_exe, width=11).grid(row=row, column=2, padx=(6, 0), pady=3)
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=2, padx=(0, 8))
+        ttk.Entry(parent, textvariable=var, width=34).grid(row=row, column=1, sticky="ew", pady=2)
+        ttk.Button(parent, text="Elegir EXE", command=self._browse_exe, width=11).grid(row=row, column=2, padx=(6, 0), pady=2)
         return row + 1
 
     def _browse_src(self):
@@ -262,6 +295,7 @@ class PackagerGUI(tk.Tk):
         )
         if f:
             self.vars["catalog"].set(f)
+            self._refresh_catalog_list()
 
     def _browse_dir(self, var):
         d = filedialog.askdirectory(title="Seleccionar carpeta de destino")
@@ -279,6 +313,83 @@ class PackagerGUI(tk.Tk):
             self.vars[k].set("")
         self.vars["version"].set("1.0")
         self.vars["install_dir"].set("C:\\GAMES\\")
+
+    def _refresh_catalog_list(self):
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+
+        catalog_path = Path(self.vars["catalog"].get().strip())
+        if not catalog_path.is_file():
+            return
+
+        try:
+            cat = json.loads(catalog_path.read_text(encoding="utf-8"))
+            for pkg in cat.get("packages", []):
+                self.tree.insert(
+                    "",
+                    "end",
+                    values=(
+                        pkg.get("id", ""),
+                        pkg.get("name", ""),
+                        pkg.get("version", ""),
+                        pkg.get("category", ""),
+                    ),
+                )
+        except Exception as e:
+            self._log(f"ERROR leyendo catálogo: {e}")
+
+    def _delete_selected(self):
+        selected = self.tree.selection()
+        if not selected:
+            messagebox.showwarning("Sin selección", "Selecciona un paquete de la lista para eliminar.")
+            return
+
+        values = self.tree.item(selected[0], "values")
+        pkg_id = values[0]
+        pkg_name = values[1]
+
+        if not messagebox.askyesno("Confirmar eliminación", f"¿Eliminar '{pkg_name}' ({pkg_id}) del catálogo?"):
+            return
+
+        catalog_path = Path(self.vars["catalog"].get().strip())
+        if not catalog_path.is_file():
+            messagebox.showerror("Error", f"No existe el archivo:\n{catalog_path}")
+            return
+
+        try:
+            cat = json.loads(catalog_path.read_text(encoding="utf-8"))
+            packages = cat.get("packages", [])
+            target_pkg = next((p for p in packages if p.get("id") == pkg_id), None)
+
+            if not target_pkg:
+                messagebox.showerror("Error", f"No se encontró '{pkg_id}' en el catálogo.")
+                return
+
+            cat["packages"] = [p for p in packages if p.get("id") != pkg_id]
+            catalog_path.write_text(json.dumps(cat, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+            removed_files = []
+            if self.vars["delete_files"].get():
+                dl_url = target_pkg.get("download_url", "")
+                if dl_url:
+                    zip_file = Path(self.vars["outdir"].get().strip()) / Path(dl_url).name
+                    if zip_file.is_file():
+                        zip_file.unlink()
+                        removed_files.append(zip_file.name)
+
+                icon_url = target_pkg.get("icon_url", "")
+                if icon_url:
+                    icon_file = Path(self.vars["icons_outdir"].get().strip()) / Path(icon_url).name
+                    if icon_file.is_file():
+                        icon_file.unlink()
+                        removed_files.append(icon_file.name)
+
+            self._refresh_catalog_list()
+            extra = f" | Archivos borrados: {', '.join(removed_files)}" if removed_files else ""
+            self._log(f"ELIMINADO {pkg_id} del catálogo{extra}")
+        except Exception as e:
+            self._log(f"ERROR al eliminar: {e}")
+            messagebox.showerror("Error", str(e))
 
     def _run(self):
         try:
@@ -299,6 +410,8 @@ class PackagerGUI(tk.Tk):
             )
             msg = f"OK {zip_path} | size={size} bytes | sha256={sha[:16]}..."
             self._log(msg)
+            self._clear()
+            self._refresh_catalog_list()
             messagebox.showinfo("Paquete creado", f"Paquete generado correctamente:\n\n{zip_path}\nTamaño: {size} bytes")
         except Exception as e:
             self._log(f"ERROR: {e}")
@@ -308,4 +421,5 @@ class PackagerGUI(tk.Tk):
 if __name__ == "__main__":
     app = PackagerGUI()
     app.mainloop()
+
 
