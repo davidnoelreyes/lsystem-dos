@@ -170,6 +170,18 @@ fn open_fs_item(st:&mut FsState, term:&mut TermState, ed:&mut EditorState, idx:u
     }
 }
 
+/// Carga un programa probando extensiones DOS (.COM/.EXE/.BAT) si no lleva.
+fn try_load(cand:&str, buf:&mut [u8]) -> Option<(usize,String)> {
+    if let Ok(n) = crate::dos::int21::read_file_path(cand.as_bytes(), buf) { if n>0 { return Some((n,String::from(cand))); } }
+    if !cand.contains('.') {
+        for ext in [".COM",".EXE",".BAT"] {
+            let mut c2=String::from(cand); c2.push_str(ext);
+            if let Ok(n) = crate::dos::int21::read_file_path(c2.as_bytes(), buf) { if n>0 { return Some((n,c2)); } }
+        }
+    }
+    None
+}
+
 fn run_dos_file(cmdline:&str, term:&mut TermState){
     static mut PROG_BUF: [u8; 512*1024] = [0; 512*1024];
     let line = cmdline.trim();
@@ -184,11 +196,7 @@ fn run_dos_file(cmdline:&str, term:&mut TermState){
     }
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(PROG_BUF) };
     // si no esta en el directorio actual, buscar en PATH
-    let mut loaded: Option<(usize, String)> = None;
-    match crate::dos::int21::read_file_path(nm.as_bytes(), buf) {
-        Ok(n) if n>0 => loaded = Some((n, nm.clone())),
-        _ => {}
-    }
+    let mut loaded: Option<(usize, String)> = try_load(&nm, buf);
     if loaded.is_none() {
         if unsafe { SHELL_ENV.is_none() } { unsafe { SHELL_ENV = Some(crate::dos::freecom::env::Env::new()); } }
         let path = unsafe { SHELL_ENV.as_ref().unwrap().get("PATH").map(|p| String::from(p)) }.unwrap_or_default();
@@ -197,10 +205,9 @@ fn run_dos_file(cmdline:&str, term:&mut TermState){
             if dir.is_empty() { continue; }
             let mut full = String::from(dir);
             full.push('\\'); full.push_str(&nm);
-            match crate::dos::int21::read_file_path(full.as_bytes(), buf) {
-                Ok(n) if n > 0 => { { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] encontrado via PATH: {} ({} bytes)\n", full, n); } loaded = Some((n, full)); break; }
-                Ok(n) => { { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] PATH {} vacio ({})\n", full, n); } }
-                Err(e) => { { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] PATH {} error {}\n", full, e); } }
+            if let Some((n, used)) = try_load(&full, buf) {
+                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] encontrado via PATH: {} ({} bytes)\n", used, n); }
+                loaded = Some((n, used)); break;
             }
         }
     }
@@ -208,6 +215,16 @@ fn run_dos_file(cmdline:&str, term:&mut TermState){
         Some((n, used)) => {
             term.lines.clear();
             term.lines.push(format!("{}> {}", cwd_str(), line));
+            if used.to_ascii_uppercase().ends_with(".BAT") {
+                if unsafe { SHELL_ENV.is_none() } { unsafe { SHELL_ENV = Some(crate::dos::freecom::env::Env::new()); } }
+                let env = unsafe { SHELL_ENV.as_mut().unwrap() };
+                let mut io = crate::dos::freecom::cmds::Io::new();
+                let rc = crate::dos::freecom::batch::run_script(&used, &[], env, &mut io);
+                if !io.out.is_empty() { for l in io.out.lines().take(40) { term.lines.push(String::from(l)); } }
+                else { term.lines.push(format!("batch rc={}", rc)); }
+                let _ = n;
+                return;
+            }
             if crate::dos::emu86::start_image(&buf[..n]) {
                 if !args.is_empty() { crate::dos::emu86::set_cmd_tail(args); }
                 { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] {} ({} bytes) emu8086 (sesion) args='{}'\n", used, n, args.trim()); }
@@ -381,7 +398,36 @@ fn run_cmd(line:&str, term:&mut TermState, fs:&mut FsState){
         "VER" => { term.lines.push(String::from("L-SYSTEM DOS 1.0")); term.lines.push(String::from("Windows Manager L-SYSTEM")); }
         "CLS" => { term.lines.clear(); }
         "DIR" => { ls_into(fs); for it in fs.items.iter().take(40) { term.lines.push(it.text.clone()); } }
-        "HELP" => { term.lines.push(String::from("Comandos: VER DIR CLS HELP CD LS PWD")); }
+        "HELP" => { term.lines.push(String::from("Comandos: VER DIR CLS HELP CD LS PWD STORE")); }
+        _ if up == "STORE" || up.starts_with("STORE ") => {
+            let rest = line.trim().get(5..).unwrap_or("").trim();
+            if rest.is_empty() || rest.eq_ignore_ascii_case("LIST") {
+                store_load();
+                match unsafe { STORE_ITEMS.as_ref() } {
+                    Some(v) => { for it in v.iter() { term.lines.push(format!("{} v{} [{}] - {}", it.name, it.version, it.id, it.category)); } }
+                    None => { term.lines.push(String::from("Catalogo no disponible (red)")); }
+                }
+            } else if rest.to_ascii_uppercase().starts_with("INSTALL ") {
+                let id = rest.get(8..).unwrap_or("").trim();
+                store_load();
+                let item = unsafe { STORE_ITEMS.as_ref() }.and_then(|v| v.iter().find(|it| it.id.eq_ignore_ascii_case(id)))
+                    .map(|it| (it.id.clone(), it.name.clone(), it.category.clone(), it.url.clone()));
+                match item {
+                    Some((id, name, cat, url)) => {
+                        term.lines.push(format!("Instalando {}...", id));
+                        let n = crate::net::store_selftest::install_package(&id, &name, &cat, &url);
+                        if n > 0 {
+                            let cat8: String = cat.to_ascii_uppercase().chars().take(8).collect();
+                            term.lines.push(format!("Instalado C:\\APPS\\{}\\{} ({} archivos)", cat8, id.to_ascii_uppercase(), n));
+                            shortcuts_load();
+                        } else { term.lines.push(String::from("Error de instalacion")); }
+                    }
+                    None => { term.lines.push(format!("Paquete no encontrado: {}", id)); }
+                }
+            } else {
+                term.lines.push(String::from("Uso: STORE [LIST] | STORE INSTALL <id>"));
+            }
+        }
         "LS" => { ls_into(fs); for it in fs.items.iter().take(40) { term.lines.push(it.text.clone()); } }
         "PWD" => { term.lines.push(fs.path.clone()); }
         _ if up.starts_with("CD ") => {
@@ -407,12 +453,18 @@ fn run_cmd(line:&str, term:&mut TermState, fs:&mut FsState){
                 if !io.out.is_empty() { for l in io.out.lines().take(40) { term.lines.push(String::from(l)); } }
                 else { term.lines.push(format!("batch rc={}", rc)); }
             } else {
+                // si existe como programa (con extension implicita), ejecutarlo
+                let exists = crate::dos::int21::file_exists(first.as_bytes())
+                    || [".COM", ".EXE", ".BAT"].iter().any(|e| { let mut c = String::from(first); c.push_str(e); crate::dos::int21::file_exists(c.as_bytes()) });
+                if exists { run_dos_file(line.trim(), term); }
+                else {
                 if unsafe { SHELL_ENV.is_none() } { unsafe { SHELL_ENV = Some(crate::dos::freecom::env::Env::new()); } }
                 let env = unsafe { SHELL_ENV.as_mut().unwrap() };
                 let mut io = crate::dos::freecom::cmds::Io::new();
                 let rc = crate::dos::freecom::shell::run_line(line, env, &mut io);
                 if !io.out.is_empty() { for l in io.out.lines().take(40) { term.lines.push(String::from(l)); } }
                 else { term.lines.push(format!("Comando/error rc={}", rc)); }
+                }
             }
         }
     }

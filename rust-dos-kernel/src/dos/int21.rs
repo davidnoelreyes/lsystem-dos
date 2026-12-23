@@ -108,6 +108,8 @@ struct DosState {
     exit_code: u8,
     switchar: u8,
     machine_name: [u8; 16],
+    cwd_path: [u8; 64],
+    cwd_path_len: usize,
 }
 
 impl DosState {
@@ -141,6 +143,8 @@ impl DosState {
             exit_code: 0,
             switchar: b'/',
             machine_name: *b"L-SYSTEM\0\0\0\0\0\0\0\0",
+            cwd_path: [0; 64],
+            cwd_path_len: 0,
         }
     }
 }
@@ -308,6 +312,7 @@ pub fn chdir_simple(name: &[u8]) -> Result<(), u16> {
         s.cwd_parent = None;
         s.cwd_name = [0; 13];
         s.cwd_name_len = 0;
+        s.cwd_path_len = 0;
         return Ok(());
     }
     if name == b".." {
@@ -326,7 +331,12 @@ pub fn chdir_simple(name: &[u8]) -> Result<(), u16> {
         if parent.is_none() {
             s.cwd_name = [0; 13];
             s.cwd_name_len = 0;
+            s.cwd_path_len = 0;
         } else {
+            let mut l = s.cwd_path_len;
+            while l > 0 && s.cwd_path[l - 1] != b'\\' { l -= 1; }
+            if l > 0 { l -= 1; }
+            s.cwd_path_len = l;
             s.cwd_name = [0; 13];
             s.cwd_name[..2].copy_from_slice(b"..");
             s.cwd_name_len = 2;
@@ -345,21 +355,40 @@ pub fn chdir_simple(name: &[u8]) -> Result<(), u16> {
     let n = core::cmp::min(enlen, 12);
     s.cwd_name[..n].copy_from_slice(&ename[..n]);
     s.cwd_name_len = n;
+    let pl = s.cwd_path_len;
+    if pl + 1 + n < 64 {
+        s.cwd_path[pl] = b'\\';
+        s.cwd_path[pl + 1..pl + 1 + n].copy_from_slice(&ename[..n]);
+        s.cwd_path_len = pl + 1 + n;
+    }
     Ok(())
 }
 
 pub fn cwd_display(buf: &mut [u8]) -> usize {
     if buf.len() < 3 { return 0; }
     buf[0]=b'C'; buf[1]=b':'; buf[2]=b'\\';
-    if cwd_is_root() { return 3; }
-    let n = unsafe { state().cwd_name_len };
+    let n = unsafe { state().cwd_path_len };
+    if n == 0 { return 3; }
     let m = core::cmp::min(n, buf.len().saturating_sub(3));
-    unsafe { buf[3..3+m].copy_from_slice(&state().cwd_name[..m]); }
+    unsafe { buf[3..3+m].copy_from_slice(&state().cwd_path[..m]); }
     3+m
 }
 
 /// Lee un fichero del directorio actual a buffer (para TYPE).
 /// Lee un fichero por ruta (absoluta o relativa, con subdirectorios).
+/// Comprueba si existe un fichero por ruta (sin leerlo entero).
+pub fn file_exists(path: &[u8]) -> bool {
+    let s = unsafe { state() };
+    let mut sp = [0u8; 130];
+    let n = core::cmp::min(path.len(), 128);
+    sp[..n].copy_from_slice(&path[..n]);
+    sp[n] = 0;
+    match resolve_path(unsafe { fat() }, s, FLAT_PTR_FLAG | sp.as_ptr() as u64, 0, true) {
+        Ok(r) => unsafe { find_in_dir(fat(), r.parent, &r.component[..r.component_len]) }.is_some(),
+        Err(_) => false,
+    }
+}
+
 pub fn read_file_path(path: &[u8], out: &mut [u8]) -> Result<usize, u16> {
     let s = unsafe { state() };
     let mut sp = [0u8; 130];
