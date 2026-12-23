@@ -31,13 +31,16 @@ pub struct Cpu8086 {
     addr_cache: Option<(u8,u16,u16)>,
     rep_next: Option<u8>,
     seg_ov: Option<u16>,
+    fpu: [f64; 8],
+    fpu_top: usize,
+    fpu_status: u16,
 }
 
 impl Cpu8086 {
     pub fn new() -> Self {
         Self {
             ax: 0, bx: 0, cx: 0, dx: 0, si: 0, di: 0, bp: 0, sp: 0xFFFE,
-            ip: 0x100, cs: 0, ds: 0, es: 0, ss: 0, flags: 0x0002, halted: false, fault: false, addr_cache: None, rep_next: None, seg_ov: None,
+            ip: 0x100, cs: 0, ds: 0, es: 0, ss: 0, flags: 0x0002, halted: false, fault: false, addr_cache: None, rep_next: None, seg_ov: None, fpu: [0.0; 8], fpu_top: 0, fpu_status: 0,
         }
     }
 
@@ -80,6 +83,202 @@ impl Cpu8086 {
 
     fn set_zs8(&mut self, v: u8) { self.flags &= !(0x0040 | 0x0080 | 0x0004); if v == 0 { self.flags |= 0x0040; } if v & 0x80 != 0 { self.flags |= 0x0080; } if (v.count_ones() & 1) == 0 { self.flags |= 0x0004; } }
     fn set_zs16(&mut self, v: u16) { self.flags &= !(0x0040 | 0x0080 | 0x0004); if v == 0 { self.flags |= 0x0040; } if v & 0x8000 != 0 { self.flags |= 0x0080; } if ((v as u8).count_ones() & 1) == 0 { self.flags |= 0x0004; } }
+    fn fpu_st(&self, i: usize) -> f64 { self.fpu[(self.fpu_top + i) & 7] }
+    fn fpu_set(&mut self, i: usize, v: f64) { self.fpu[(self.fpu_top + i) & 7] = v; }
+    fn fpu_push(&mut self, v: f64) {
+        self.fpu_top = (self.fpu_top.wrapping_sub(1)) & 7;
+        self.fpu[self.fpu_top] = v;
+    }
+    fn fpu_pop(&mut self) { self.fpu_top = (self.fpu_top + 1) & 7; }
+    fn fpu_cmp(&mut self, v: f64) {
+        let a = self.fpu_st(0);
+        self.fpu_status &= !0x4500;
+        if a > v { } else if a < v { self.fpu_status |= 0x0100; } else { self.fpu_status |= 0x4000; }
+    }
+    fn fpu_mem(&mut self, mem:&[u8; MEM_SIZE], addr: usize, n: usize) -> u64 {
+        let mut v=0u64;
+        for k in 0..n { v |= (mem[(addr+k)&0xFFFFF] as u64) << (8*k); }
+        v
+    }
+    fn fpu_store(&mut self, mem:&mut [u8; MEM_SIZE], addr: usize, n: usize, v: u64) {
+        for k in 0..n { mem[(addr+k)&0xFFFFF] = (v >> (8*k)) as u8; }
+    }
+    fn exec_fpu(&mut self, mem:&mut [u8; MEM_SIZE], op: u8) {
+        let modrm = self.fetch8(mem);
+        let m = (modrm >> 6) & 3;
+        let reg = ((modrm >> 3) & 7) as usize;
+        let rm = (modrm & 7) as usize;
+        let addr = if m != 3 { let (seg, off) = self.rm_addr(mem, modrm); (((seg as usize) << 4) + off as usize) & 0xFFFFF } else { 0 };
+        let f32v = |c: &Self| f32::from_le_bytes([mem[addr], mem[addr+1], mem[addr+2], mem[addr+3]]) as f64;
+        let f64v = |c: &Self| f64::from_le_bytes([mem[addr], mem[addr+1], mem[addr+2], mem[addr+3], mem[addr+4], mem[addr+5], mem[addr+6], mem[addr+7]]);
+        let _ = &f32v; let _ = &f64v;
+        match op {
+            0xD8 => {
+                if m != 3 {
+                    let v = f32v(self);
+                    match reg { 0=>{let a=self.fpu_st(0); self.fpu_set(0,a+v);} 1=>{let a=self.fpu_st(0); self.fpu_set(0,a*v);}
+                        2=>self.fpu_cmp(v), 3=>{self.fpu_cmp(v); self.fpu_pop();}
+                        4=>{let a=self.fpu_st(0); self.fpu_set(0,a-v);} 5=>{let a=self.fpu_st(0); self.fpu_set(0,v-a);}
+                        6=>{let a=self.fpu_st(0); self.fpu_set(0, if v!=0.0 {a/v} else {a});} 7=>{let a=self.fpu_st(0); self.fpu_set(0, if a!=0.0 {v/a} else {v});} _=>{} }
+                } else {
+                    match reg {
+                        0=>{let v=self.fpu_st(rm); let a=self.fpu_st(0); self.fpu_set(0,a+v);}
+                        1=>{let v=self.fpu_st(rm); let a=self.fpu_st(0); self.fpu_set(0,a*v);}
+                        2=>{let v=self.fpu_st(rm); self.fpu_cmp(v);}
+                        3=>{let v=self.fpu_st(rm); self.fpu_cmp(v); self.fpu_pop();}
+                        4=>{let v=self.fpu_st(rm); let a=self.fpu_st(0); self.fpu_set(0,a-v);}
+                        5=>{let v=self.fpu_st(rm); let a=self.fpu_st(0); self.fpu_set(0,v-a);}
+                        6=>{let v=self.fpu_st(rm); let a=self.fpu_st(0); self.fpu_set(0, if v!=0.0 {a/v} else {a});}
+                        7=>{let v=self.fpu_st(rm); let a=self.fpu_st(0); self.fpu_set(0, if a!=0.0 {v/a} else {v});}
+                        _=>{}
+                    }
+                }
+            }
+            0xD9 => {
+                if m != 3 {
+                    match reg {
+                        0=>{let v=f32v(self); self.fpu_push(v);}                      // FLD m32
+                        2=>{let v=self.fpu_st(0); self.fpu_store(mem, addr, 4, (v as f32).to_bits() as u64);} // FST m32
+                        3=>{let v=self.fpu_st(0); self.fpu_store(mem, addr, 4, (v as f32).to_bits() as u64); self.fpu_pop();} // FSTP m32
+                        7=>{self.fpu_store(mem, addr, 2, 0x037F);}                    // FNSTCW
+                        _=>{}
+                    }
+                } else {
+                    match modrm {
+                        0xC0..=0xC7 => { let v=self.fpu_st(rm); self.fpu_push(v); }   // FLD ST(i)
+                        0xC8..=0xCF => { let a=self.fpu_st(0); let b=self.fpu_st(rm); self.fpu_set(0,b); self.fpu_set(rm,a); } // FXCH
+                        0xE0 => { let a=self.fpu_st(0); self.fpu_set(0,-a); }          // FCHS
+                        0xE1 => { let a=self.fpu_st(0); self.fpu_set(0, a.abs()); }    // FABS
+                        0xE8 => self.fpu_push(1.0),                                    // FLD1
+                        0xEE => self.fpu_push(0.0),                                    // FLDZ
+                        _=>{}
+                    }
+                }
+            }
+            0xDA => {
+                if m != 3 {
+                    let v = self.fpu_mem(mem, addr, 4) as u32 as i32 as f64;
+                    match reg { 0=>{let a=self.fpu_st(0); self.fpu_set(0,a+v);} 1=>{let a=self.fpu_st(0); self.fpu_set(0,a*v);}
+                        2=>self.fpu_cmp(v), 3=>{self.fpu_cmp(v); self.fpu_pop();}
+                        4=>{let a=self.fpu_st(0); self.fpu_set(0,a-v);} 5=>{let a=self.fpu_st(0); self.fpu_set(0,v-a);}
+                        6=>{let a=self.fpu_st(0); self.fpu_set(0, if v!=0.0 {a/v} else {a});} 7=>{let a=self.fpu_st(0); self.fpu_set(0, if a!=0.0 {v/a} else {v});} _=>{} }
+                } else if modrm == 0xE9 { // FUCOMPP
+                    self.fpu_pop(); self.fpu_pop();
+                }
+            }
+            0xDB => {
+                if m != 3 {
+                    match reg {
+                        0=>{let v=self.fpu_mem(mem, addr, 4) as u32 as i32 as f64; self.fpu_push(v);} // FILD m32
+                        2=>{let v=self.fpu_st(0) as i32 as u32; self.fpu_store(mem, addr, 4, v as u64);} // FIST m32
+                        3=>{let v=self.fpu_st(0) as i32 as u32; self.fpu_store(mem, addr, 4, v as u64); self.fpu_pop();} // FISTP
+                        _=>{}
+                    }
+                } else if modrm == 0xE3 { // FNINIT
+                    self.fpu = [0.0; 8]; self.fpu_top = 0; self.fpu_status = 0;
+                }
+            }
+            0xDC => {
+                if m != 3 {
+                    let v = f64v(self);
+                    match reg { 0=>{let a=self.fpu_st(0); self.fpu_set(0,a+v);} 1=>{let a=self.fpu_st(0); self.fpu_set(0,a*v);}
+                        4=>{let a=self.fpu_st(0); self.fpu_set(0,a-v);} 5=>{let a=self.fpu_st(0); self.fpu_set(0,v-a);}
+                        6=>{let a=self.fpu_st(0); self.fpu_set(0, if v!=0.0 {a/v} else {a});} 7=>{let a=self.fpu_st(0); self.fpu_set(0, if a!=0.0 {v/a} else {v});} _=>{} }
+                } else {
+                    match reg {
+                        0=>{let v=self.fpu_st(0); let a=self.fpu_st(rm); self.fpu_set(rm,a+v);}
+                        1=>{let v=self.fpu_st(0); let a=self.fpu_st(rm); self.fpu_set(rm,a*v);}
+                        4=>{let v=self.fpu_st(0); let a=self.fpu_st(rm); self.fpu_set(rm,a-v);}
+                        5=>{let v=self.fpu_st(0); let a=self.fpu_st(rm); self.fpu_set(rm,v-a);}
+                        6=>{let v=self.fpu_st(0); let a=self.fpu_st(rm); self.fpu_set(rm, if v!=0.0 {a/v} else {a});}
+                        7=>{let v=self.fpu_st(0); let a=self.fpu_st(rm); self.fpu_set(rm, if a!=0.0 {v/a} else {v});}
+                        _=>{}
+                    }
+                }
+            }
+            0xDD => {
+                if m != 3 {
+                    match reg {
+                        0=>{let v=f64v(self); self.fpu_push(v);} // FLD m64
+                        2=>{let v=self.fpu_st(0); self.fpu_store(mem, addr, 8, v.to_bits());} // FST m64
+                        3=>{let v=self.fpu_st(0); self.fpu_store(mem, addr, 8, v.to_bits()); self.fpu_pop();} // FSTP m64
+                        7=>{let st=self.fpu_status | (self.fpu_top as u16) << 11; self.fpu_store(mem, addr, 2, st as u64);} // FNSTSW
+                        _=>{}
+                    }
+                } else if reg == 3 { // FSTP ST(i)
+                    let v = self.fpu_st(0); self.fpu_set(rm, v); self.fpu_pop();
+                }
+            }
+            0xDE => {
+                if m != 3 {
+                    let v = self.fpu_mem(mem, addr, 2) as i16 as f64;
+                    match reg { 0=>{let a=self.fpu_st(0); self.fpu_set(0,a+v);} 1=>{let a=self.fpu_st(0); self.fpu_set(0,a*v);}
+                        2=>self.fpu_cmp(v), 3=>{self.fpu_cmp(v); self.fpu_pop();}
+                        4=>{let a=self.fpu_st(0); self.fpu_set(0,a-v);} 5=>{let a=self.fpu_st(0); self.fpu_set(0,v-a);}
+                        6=>{let a=self.fpu_st(0); self.fpu_set(0, if v!=0.0 {a/v} else {a});} 7=>{let a=self.fpu_st(0); self.fpu_set(0, if a!=0.0 {v/a} else {v});} _=>{} }
+                } else if modrm == 0xD9 { // FCOMPP
+                    let v = self.fpu_st(1); self.fpu_cmp(v); self.fpu_pop(); self.fpu_pop();
+                }
+            }
+            0xDF => {
+                if m != 3 {
+                    match reg {
+                        0=>{let v=self.fpu_mem(mem, addr, 2) as i16 as f64; self.fpu_push(v);} // FILD m16
+                        2=>{let v=self.fpu_st(0) as i16 as u16; self.fpu_store(mem, addr, 2, v as u64);} // FIST m16
+                        3=>{let v=self.fpu_st(0) as i16 as u16; self.fpu_store(mem, addr, 2, v as u64); self.fpu_pop();} // FISTP m16
+                        5=>{let v=self.fpu_mem(mem, addr, 8) as i64 as f64; self.fpu_push(v);} // FILD m64
+                        7=>{let v=self.fpu_st(0) as i64 as u64; self.fpu_store(mem, addr, 8, v); self.fpu_pop();} // FISTP m64
+                        _=>{}
+                    }
+                } else if modrm == 0xE0 { // FNSTSW AX
+                    self.ax = self.fpu_status | ((self.fpu_top as u16) << 11);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn shift8(&mut self, mem:&mut [u8; MEM_SIZE], modrm:u8, op2:u8, cnt:u8) {
+        if cnt == 0 { return; }
+        let mut v = self.rm8_get(mem, modrm);
+        let mut cf = (self.flags & 1) != 0;
+        let c = if op2 >= 4 { cnt.min(8) } else { cnt % 8 };
+        for _ in 0..c {
+            match op2 {
+                0 => { let b = v >> 7; v = (v << 1) | b; cf = b != 0; }        // ROL
+                1 => { let b = v & 1; v = (v >> 1) | (b << 7); cf = b != 0; }  // ROR
+                2 => { let b = v >> 7; v = (v << 1) | cf as u8; cf = b != 0; } // RCL
+                3 => { let b = v & 1; v = (v >> 1) | ((cf as u8) << 7); cf = b != 0; } // RCR
+                4 | 6 => { cf = (v >> 7) != 0; v <<= 1; }                      // SHL/SAL
+                5 => { cf = (v & 1) != 0; v >>= 1; }                           // SHR
+                7 => { cf = (v & 1) != 0; v = ((v as i8) >> 1) as u8; }        // SAR
+                _ => {}
+            }
+        }
+        self.rm8_set(mem, modrm, v);
+        self.set_zs8(v);
+        if op2 != 6 { self.flags = (self.flags & !1) | cf as u16; }
+    }
+    fn shift16(&mut self, mem:&mut [u8; MEM_SIZE], modrm:u8, op2:u8, cnt:u8) {
+        if cnt == 0 { return; }
+        let mut v = self.rm16_get(mem, modrm);
+        let mut cf = (self.flags & 1) != 0;
+        let c = if op2 >= 4 { cnt.min(16) } else { cnt % 16 };
+        for _ in 0..c {
+            match op2 {
+                0 => { let b = v >> 15; v = (v << 1) | b; cf = b != 0; }
+                1 => { let b = v & 1; v = (v >> 1) | (b << 15); cf = b != 0; }
+                2 => { let b = v >> 15; v = (v << 1) | cf as u16; cf = b != 0; }
+                3 => { let b = v & 1; v = (v >> 1) | ((cf as u16) << 15); cf = b != 0; }
+                4 | 6 => { cf = (v >> 15) != 0; v <<= 1; }
+                5 => { cf = (v & 1) != 0; v >>= 1; }
+                7 => { cf = (v & 1) != 0; v = ((v as i16) >> 1) as u16; }
+                _ => {}
+            }
+        }
+        self.rm16_set(mem, modrm, v);
+        self.set_zs16(v);
+        if op2 != 6 { self.flags = (self.flags & !1) | cf as u16; }
+    }
     fn set_of(&mut self, on: bool) { self.flags = (self.flags & !0x0800) | if on { 0x0800 } else { 0 }; }
     fn set_addf8(&mut self, a: u8, b: u8, r: u8, cin: u8) { self.set_of((!(a ^ b) & (a ^ r) & 0x80) != 0); self.flags = (self.flags & !1) | if (a as u16)+(b as u16)+(cin as u16) > 0xFF {1} else {0}; }
     fn set_addf16(&mut self, a: u16, b: u16, r: u16, cin: u16) { self.set_of((!(a ^ b) & (a ^ r) & 0x8000) != 0); self.flags = (self.flags & !1) | if (a as u32)+(b as u32)+(cin as u32) > 0xFFFF {1} else {0}; }
@@ -814,12 +1013,12 @@ impl Cpu8086 {
                 0x8D => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let (_seg,off)=self.rm_addr(mem,modrm); self.set_reg16(reg,off); }
                 0x99 => { if self.ax & 0x8000 != 0 { self.dx = 0xFFFF; } else { self.dx = 0; } } // CWD
                 0x98 => { let v = (self.ax as u8) as i8 as i16 as u16; self.ax = v; } // CBW
-                0xD0 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let mut v=self.rm8_get(mem,modrm); match op2 { 4=>{let c=v&1; v=v<<1; self.rm8_set(mem,modrm,v); self.set_zs8(v); self.flags=(self.flags&!1)|c as u16;} 5=>{let c=v&1; v=v>>1; self.rm8_set(mem,modrm,v); self.set_zs8(v); self.flags=(self.flags&!1)|c as u16;} 7=>{let c=v>>7; v=(v<<1)|c; self.rm8_set(mem,modrm,v); self.flags=(self.flags&!1)|c as u16;} _=>{} } }
-                0xD1 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let mut v=self.rm16_get(mem,modrm); match op2 { 4=>{let c=(v&1) as u16; v=v<<1; self.rm16_set(mem,modrm,v); self.set_zs16(v); self.flags=(self.flags&!1)|c;} 5=>{let c=(v&1) as u16; v=v>>1; self.rm16_set(mem,modrm,v); self.set_zs16(v); self.flags=(self.flags&!1)|c;} 7=>{let c=(v>>15) as u16; v=(v<<1)|c; self.rm16_set(mem,modrm,v); self.flags=(self.flags&!1)|c;} _=>{} } }
-                0xD2 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=(self.cx&0xFF) as u8; let mut v=self.rm8_get(mem,modrm); for _ in 0..cnt { match op2 {4=>{let c=v&1; v<<=1; self.flags=(self.flags&!1)|c as u16;}5=>{let c=v&1; v>>=1; self.flags=(self.flags&!1)|c as u16;} _=>{} } } self.rm8_set(mem,modrm,v); self.set_zs8(v); }
-                0xD3 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=(self.cx&0xFF) as u8; let mut v=self.rm16_get(mem,modrm); for _ in 0..cnt { match op2 {4=>{let c=(v&0x8000)!=0; v<<=1; self.flags=(self.flags&!1)|(c as u16);}5=>{let c=(v&1)!=0; v>>=1; self.flags=(self.flags&!1)|(c as u16);}7=>{let c=(v>>15)&1; v=(v<<1)|c; self.flags=(self.flags&!1)|c;} _=>{} } } self.rm16_set(mem,modrm,v); self.set_zs16(v); }
-                0xC0 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=self.fetch8(mem); let mut v=self.rm8_get(mem,modrm); for _ in 0..cnt { match op2 {4=>{let c=(v&0x80)!=0; v<<=1; self.flags=(self.flags&!1)|(c as u16);}5=>{let c=(v&1)!=0; v>>=1; self.flags=(self.flags&!1)|(c as u16);} _=>{} } } self.rm8_set(mem,modrm,v); self.set_zs8(v); }
-                0xC1 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=self.fetch8(mem); let mut v=self.rm16_get(mem,modrm); for _ in 0..cnt { match op2 {4=>{let c=(v&0x8000)!=0; v<<=1; self.flags=(self.flags&!1)|(c as u16);}5=>{let c=(v&1)!=0; v>>=1; self.flags=(self.flags&!1)|(c as u16);}7=>{let c=(v>>15)&1; v=(v<<1)|c; self.flags=(self.flags&!1)|c;} _=>{} } } self.rm16_set(mem,modrm,v); self.set_zs16(v); }
+                0xD0 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; self.shift8(mem,modrm,op2,1); }
+                0xD1 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; self.shift16(mem,modrm,op2,1); }
+                0xD2 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=(self.cx&0xFF) as u8; self.shift8(mem,modrm,op2,cnt); }
+                0xD3 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=(self.cx&0xFF) as u8; self.shift16(mem,modrm,op2,cnt); }
+                0xC0 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=self.fetch8(mem); self.shift8(mem,modrm,op2,cnt); }
+                0xC1 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let cnt=self.fetch8(mem); self.shift16(mem,modrm,op2,cnt); }
                 0xF6 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); match op2 {0=>{let imm=self.fetch8(mem); let r=v&imm; self.set_zs8(r);} 2=>{let r=(!v).wrapping_add(1); self.rm8_set(mem,modrm,r); self.set_zs8(r);} 3=>{let r=(!v).wrapping_add(1); self.rm8_set(mem,modrm,r); self.set_zs8(r);} 4=>{let a=self.ax as u8; let r=(a as u16)*(v as u16); self.ax=r;} 5=>{let r=(a_i8(self.ax) as i16).wrapping_mul(v as i8 as i16); self.ax=r as u16;} 6=>{if v!=0 { let ax=self.ax; let q=ax/(v as u16); let r=ax%(v as u16); self.ax=((r&0xFF)<<8)|(q&0xFF); } else { self.do_int(mem, 0); }} 7=>{if v!=0 { let n=self.ax as i16; let d=v as i8 as i16; if d!=0 { let q=n/d; let r=n%d; self.ax=(((r as u8) as u16)<<8)|((q as u8) as u16); } }} _=>{} } }
                 0xF7 => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let v=self.rm16_get(mem,modrm); match op2 {0=>{let imm=self.fetch16(mem); let r=v&imm; self.set_zs16(r);} 2=>{let r=(!v).wrapping_add(1); self.rm16_set(mem,modrm,r); self.set_zs16(r);} 3=>{let r=(!v).wrapping_add(1); self.rm16_set(mem,modrm,r); self.set_zs16(r);} 4=>{let r=(self.ax as u32)*(v as u32); self.ax=r as u16; self.dx=(r>>16) as u16;} 5=>{let r=((self.ax as i16 as i32).wrapping_mul(v as i16 as i32)) as u32; self.ax=r as u16; self.dx=(r>>16) as u16;} 6=>{if v!=0 { let n=((self.dx as u32)<<16)|(self.ax as u32); let q=n/(v as u32); let r=n%(v as u32); self.ax=q as u16; self.dx=r as u16; } else { self.do_int(mem, 0); }} 7=>{if v!=0 { let n=((((self.dx as u16 as i16) as i32) as i64)<<16)|((self.ax as u16) as i32 as i64); let d=v as i16 as i32 as i64; if d!=0 { let q=n/d; let r=n%d; self.ax=q as u16; self.dx=r as u16; } }} _=>{} } }
                 0xFE => { let modrm=self.fetch8(mem); let op2=(modrm>>3)&7; let v=self.rm8_get(mem,modrm); match op2 {0=>{let r=v.wrapping_add(1); self.rm8_set(mem,modrm,r); self.set_zs8(r);}1=>{let r=v.wrapping_sub(1); self.rm8_set(mem,modrm,r); self.set_zs8(r);} _=>{} } }
@@ -828,6 +1027,7 @@ impl Cpu8086 {
                 0x6A => { let v=self.fetch8(mem) as i8 as i16 as u16; self.push(mem, v); } // PUSH imm8
                 0x69 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let a=self.rm16_get(mem,modrm); let imm=self.fetch16(mem); let r=a.wrapping_mul(imm); self.set_reg16(reg,r); self.set_zs16(r); }
                 0x6B => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let a=self.rm16_get(mem,modrm); let imm=self.fetch8(mem) as i8 as i16 as u16; let r=a.wrapping_mul(imm); self.set_reg16(reg,r); self.set_zs16(r); }
+                0xD8..=0xDF => { self.exec_fpu(mem, op); }
                 // --- ALU con carry (ADC/SBB) ---
                 0x10 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg8(reg); let a=self.rm8_get(mem,modrm); let c=(self.flags&1) as u8; let r=a.wrapping_add(v).wrapping_add(c); self.rm8_set(mem,modrm,r); self.set_zs8(r); self.set_addf8(a,v,r,c); }
                 0x11 => { let modrm=self.fetch8(mem); let reg=(modrm>>3)&7; let v=self.get_reg16(reg); let a=self.rm16_get(mem,modrm); let c=self.flags&1; let r=a.wrapping_add(v).wrapping_add(c); self.rm16_set(mem,modrm,r); self.set_zs16(r); self.set_addf16(a,v,r,c); }
