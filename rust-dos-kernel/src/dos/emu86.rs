@@ -481,6 +481,56 @@ impl Cpu8086 {
                 self.exec_child(mem, self.ds, self.dx, self.es, self.bx);
                 return;
             }
+            // AH=0Ah: entrada con buffer (max, len, chars, CR) desde la cola DOS
+            if ah == 0x0A {
+                let base = (((self.ds as usize) << 4) + self.dx as usize) & 0xFFFFF;
+                let max = mem[base] as usize;
+                let mut n = mem[base + 1] as usize;
+                loop {
+                    match pop_dos_key() {
+                        Some(sc) => {
+                            let ch = key_ascii(sc);
+                            if ch == 13 {
+                                mem[(base + 2 + n) & 0xFFFFF] = 13;
+                                mem[(base + 1) & 0xFFFFF] = (n + 1) as u8;
+                                teletype(mem, 13, 0x07); teletype(mem, 10, 0x07);
+                                return;
+                            }
+                            if ch == 8 { if n > 0 { n -= 1; teletype(mem, 8, 0x07); } continue; }
+                            if ch >= 32 && n + 1 < max {
+                                mem[(base + 2 + n) & 0xFFFFF] = ch; n += 1; teletype(mem, ch, 0x07);
+                            }
+                        }
+                        None => {
+                            mem[(base + 1) & 0xFFFFF] = n as u8;
+                            if session_active() { self.ip = self.ip.wrapping_sub(2); }
+                            return;
+                        }
+                    }
+                }
+            }
+            // AH=40h a stdout/stderr: escribir en la pantalla de texto
+            if ah == 0x40 && (self.bx == 1 || self.bx == 2) {
+                let base = (((self.ds as usize) << 4) + self.dx as usize) & 0xFFFFF;
+                let cnt = self.cx as usize;
+                for i in 0..cnt { let b = mem[(base + i) & 0xFFFFF]; teletype(mem, b, 0x07); }
+                self.ax = cnt as u16;
+                return;
+            }
+            // AH=3Fh del handle 0 (stdin): leer de la cola DOS
+            if ah == 0x3F && self.bx == 0 {
+                let base = (((self.ds as usize) << 4) + self.dx as usize) & 0xFFFFF;
+                let cnt = self.cx as usize;
+                let mut n = 0usize;
+                while n < cnt {
+                    match pop_dos_key() {
+                        Some(sc) => { let ch = key_ascii(sc); mem[(base + n) & 0xFFFFF] = ch; n += 1; if ch == 13 { break; } }
+                        None => { if session_active() { self.ip = self.ip.wrapping_sub(2); } break; }
+                    }
+                }
+                self.ax = n as u16;
+                return;
+            }
             if ah == 0x0B { // check input status
                 self.ax = (self.ax & 0xFF00) | if peek_dos_key().is_some() { 0xFF } else { 0 };
                 return;
