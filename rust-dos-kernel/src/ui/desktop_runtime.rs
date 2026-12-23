@@ -28,6 +28,7 @@ static mut Z: [usize; 6] = [1,2,3,4,5,0]; // back->front (Terminal al frente)
 static mut START_OPEN: bool = false;
 static mut DRAG: Option<(usize,i32,i32)> = None;
 static mut RESIZE: Option<usize> = None;
+static mut MINIMIZED: [bool;6] = [false;6];
 static mut THEME_ACCENT: u32 = 0xFF0078D4;
 static mut THEME_BG: u32 = 0xFFF3F4F8;
 static mut THEME_FG: u32 = 0xFF202020;
@@ -500,7 +501,7 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
 
     let labels = ["Terminal","Explorer","Store","Config","Hermes","Webamp"];
     let mut active: [&str;6] = ["";6]; let mut an=0usize;
-    for idx in 0..6 { let w=WINS[Z[idx]]; if w.visible { active[an]=labels[w.app as usize]; an+=1; } }
+    for idx in 0..6 { let i=Z[idx]; let w=WINS[i]; if w.visible || unsafe{MINIMIZED[i]} { active[an]=labels[w.app as usize]; an+=1; } }
     ozd::draw_taskbar(buf, &theme, buf.width, buf.height, START_OPEN, &active[..an]);
     { // reloj en la barra de tareas
         let r = crate::drivers::rtc::read();
@@ -862,7 +863,13 @@ pub fn run(fb: &mut Framebuffer) -> ! {
             if clicked {
                 let (mx,my)=(unsafe{CUR_X},unsafe{CUR_Y});
                 let (w,h)=(fb.width() as i32, fb.height() as i32);
-                if hit_start(mx,my,w,h) { unsafe{ START_OPEN=!START_OPEN; } need_redraw=true; }
+                if my>=h-32 && my<=h-8 && mx>=104 && mx<w-180 {
+                    // boton de ventana en la barra de tareas
+                    let k=((mx-104)/116) as usize;
+                    let mut idxs=[0usize;6]; let mut n=0usize;
+                    for zi in 0..6 { let i=unsafe{Z[zi]}; if unsafe{WINS[i].visible || MINIMIZED[i]} { idxs[n]=i; n+=1; } }
+                    if k<n { unsafe{ WINS[idxs[k]].visible=true; MINIMIZED[idxs[k]]=false; bring_front(idxs[k]); } need_redraw=true; }
+                } else if hit_start(mx,my,w,h) { unsafe{ START_OPEN=!START_OPEN; } need_redraw=true; }
                 else if unsafe{START_OPEN} {
                     if let Some((t, idx))=start_action_at(mx,my,h) {
                         if t != 0 { unsafe{ START_OPEN=false; } }
@@ -897,7 +904,7 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                             { let mut sp=SerialPort::com1(); let _=write!(sp, "[DESK] click icon ii={} pos={},{} last={:?} now={} dbl={} drag={}\n", ii, mx, my, unsafe{LAST_DESK_CLICK}, now, dbl, unsafe{DRAG_ICON.is_some()}); }
                             unsafe{ LAST_DESK_CLICK = Some((mx,my,now)); DRAG_ICON = Some((ii, mx-ICONS[ii].0, my-ICONS[ii].1)); }
                             if dbl {
-                                if ii<6 { unsafe{ WINS[ii].visible=true; bring_front(ii); if ii==1 { ls_into(&mut fs); } if ii==2 { store_load(); } } }
+                                if ii<6 { unsafe{ WINS[ii].visible=true; MINIMIZED[ii]=false; bring_front(ii); if ii==1 { ls_into(&mut fs); } if ii==2 { store_load(); } } }
                                 else {
                                     let target = unsafe { SHORTCUTS.as_ref().and_then(|v| v.get(ii-100)).map(|s| s.target.clone()) };
                                     { let mut sp=SerialPort::com1(); let _=write!(sp, "[DESK] dbl shortcut ii={} target={:?}\n", ii, target); }
@@ -924,10 +931,10 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                             bring_front(i);
                             let g=WINS[i].g;
                             let cr=g.close_rect(); let mr=g.max_rect(); let nr=g.min_rect();
-                            if mx>=cr.x&&mx<cr.x+cr.w&&my>=cr.y&&my<cr.y+cr.h { WINS[i].visible=false; }
+                            if mx>=cr.x&&mx<cr.x+cr.w&&my>=cr.y&&my<cr.y+cr.h { WINS[i].visible=false; MINIMIZED[i]=false; }
                             else if mx>=mr.x&&mx<mr.x+mr.w&&my>=mr.y&&my<mr.y+mr.h {
                                 if g.w < w-20 { WINS[i].g.x=10; WINS[i].g.y=10; WINS[i].g.w=w-20; WINS[i].g.h=h-60; } else { WINS[i].g.x=80+(i as i32)*20; WINS[i].g.y=60+(i as i32)*20; WINS[i].g.w=720; WINS[i].g.h=420; }
-                            } else if mx>=nr.x&&mx<nr.x+nr.w&&my>=nr.y&&my<nr.y+nr.h { WINS[i].visible=false; }
+                            } else if mx>=nr.x&&mx<nr.x+nr.w&&my>=nr.y&&my<nr.y+nr.h { WINS[i].visible=false; MINIMIZED[i]=true; }
                             else if mx>=g.x+g.w-14 && mx<g.x+g.w && my>=g.y+g.h-14 && my<g.y+g.h { RESIZE=Some(i); }
                             else if my>=g.y && my<g.y+28 { DRAG=Some((i, mx-g.x, my-g.y)); }
                             else if WINS[i].app==App::Explorer {
