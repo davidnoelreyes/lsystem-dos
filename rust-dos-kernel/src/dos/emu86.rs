@@ -637,6 +637,57 @@ impl Cpu8086 {
             }
             return;
         }
+        // INT 1Ah (reloj del sistema)
+        if num == 0x1A {
+            let ah = (self.ax >> 8) as u8;
+            match ah {
+                0x00 => {
+                    let t = crate::arch::pit::ticks() as u32;
+                    self.cx = (t >> 16) as u16;
+                    self.dx = (t & 0xFFFF) as u16;
+                    self.ax &= 0xFF00; // AL=0: no paso de medianoche
+                }
+                0x01 => {} // fijar ticks: ignorado
+                0x02 => {
+                    let r = crate::drivers::rtc::read();
+                    self.cx = ((r.hour as u16) << 8) | r.minute as u16;
+                    self.dx = (r.second as u16) << 8;
+                }
+                0x04 => {
+                    let r = crate::drivers::rtc::read();
+                    self.cx = ((((r.year % 100) / 10) as u16) << 12) | (((r.year % 10) as u16) << 8)
+                           | ((((r.month / 10) as u16) << 4) | (r.month % 10) as u16);
+                    self.dx = ((((r.day / 10) as u16) << 12) | (((r.day % 10) as u16) << 8));
+                }
+                _ => {}
+            }
+            return;
+        }
+        // INT 25h/26h (lectura/escritura absoluta de disco)
+        if num == 0x25 || num == 0x26 {
+            let drive = self.ax as u8; // AL
+            let count = self.cx as u32;
+            let start = self.dx as u32;
+            let buf = (((self.ds as usize) << 4) + self.bx as usize) & 0xFFFFF;
+            let mut err: u16 = 0;
+            if !(drive == 2 || drive == 3 || drive >= 0x80) { err = 0x0001; }
+            if err == 0 {
+                for i in 0..count {
+                    let mut sb = [0u8; 512];
+                    if num == 0x25 {
+                        if crate::dos::int21::read_disk_raw(start as u64 + i as u64, &mut sb).is_err() { err = 0x0200; break; }
+                        for k in 0..512 { mem[(buf + (i as usize) * 512 + k) & 0xFFFFF] = sb[k]; }
+                    } else {
+                        for k in 0..512 { sb[k] = mem[(buf + (i as usize) * 512 + k) & 0xFFFFF]; }
+                        if crate::dos::int21::write_disk_raw(start as u64 + i as u64, &sb).is_err() { err = 0x0200; break; }
+                    }
+                }
+            }
+            if err != 0 { self.flags |= 1; self.ax = err; } else { self.flags &= !1; self.ax = 0; }
+            // convencion DOS real: los flags quedan en la pila del llamante
+            self.push(mem, self.flags);
+            return;
+        }
         // INT 13h (disk BIOS) sobre el disco ATA montado
         if num == 0x13 {
             let ah = (self.ax >> 8) as u8;
