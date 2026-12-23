@@ -33,7 +33,7 @@ static mut THEME_FG: u32 = 0xFF202020;
 static mut STORE_PROGRESS: u32 = 0;
 static mut SHELL_ENV: Option<crate::dos::freecom::env::Env> = None;
 
-struct StoreItem { id: String, name: String, version: String, url: String }
+struct StoreItem { id: String, name: String, version: String, url: String, category: String }
 static mut STORE_ITEMS: Option<Vec<StoreItem>> = None;
 static mut STORE_SEL: usize = 0;
 static mut STORE_MSG: Option<String> = None;
@@ -61,7 +61,8 @@ fn store_load() {
                 let name = store_field(chunk, "\"name\": \"");
                 let version = store_field(chunk, "\"version\": \"");
                 let url = store_field(chunk, "\"download_url\": \"");
-                items.push(StoreItem { id, name, version, url });
+                let category = store_field(chunk, "\"category\": \"");
+                items.push(StoreItem { id, name, version, url, category });
             }
             unsafe { STORE_MSG = Some(format!("Catalogo del servidor: {} paquetes", items.len())); STORE_ITEMS = Some(items); }
         }
@@ -69,7 +70,7 @@ fn store_load() {
     }
 }
 static mut ICONS: [(i32,i32);6] = [(24,24),(24,96),(24,168),(24,240),(24,312),(24,384)];
-struct Shortcut { name: String, target: String }
+struct Shortcut { name: String, target: String, category: String }
 static mut SHORTCUTS: Option<Vec<Shortcut>> = None;
 static SHORTCUT_POS: [(i32,i32);4] = [(120,520),(216,520),(120,600),(216,600)];
 static mut DRAG_ICON: Option<(usize,i32,i32)> = None;
@@ -220,13 +221,82 @@ fn shortcuts_load(){
         if let Ok(m)=crate::dos::int21::read_file_cwd(&names[k][..lens[k]], &mut buf) {
             let t=core::str::from_utf8(&buf[..m]).unwrap_or("");
             if let Some((name,target))=t.split_once('|') {
-                v.push(Shortcut{ name:String::from(name), target:String::from(target) });
+                let cat = target.split_once('|').map(|(_,c)| c.trim()).unwrap_or("Aplicaciones");
+                let tgt = target.split_once('|').map(|(t,_)| t).unwrap_or(target);
+                v.push(Shortcut{ name:String::from(name), target:String::from(tgt), category:String::from(cat) });
             }
         }
     }
     let _ = crate::dos::int21::chdir_simple(b"\\");
     { let mut sp=SerialPort::com1(); let _=write!(sp, "[DESK] accesos directos: {}\n", v.len()); for sc in v.iter() { let _=write!(sp, "[DESK]  {} -> {}\n", sc.name, sc.target); } }
     unsafe { SHORTCUTS = Some(v); }
+}
+
+static mut TZ_OFF: i32 = 0; // zona horaria en horas
+
+fn now_str() -> String {
+    let r = crate::drivers::rtc::read();
+    let h = ((r.hour as i32 + unsafe { TZ_OFF }) % 24 + 24) % 24;
+    format!("{:02}:{:02}:{:02} {:02}/{:02}/{:04}", h, r.minute, r.second, r.day, r.month, r.year)
+}
+
+/// Escaneo PCI con nombre de driver/estado (cacheado).
+static mut HW_LIST: Option<Vec<String>> = None;
+fn hw_list() -> &'static Vec<String> {
+    unsafe {
+        if HW_LIST.is_none() {
+            let mut v: Vec<String> = Vec::new();
+            for bus in 0u8..=32 { for dev in 0u8..32 { for func in 0u8..8 {
+                let addr = (1u32<<31) | ((bus as u32)<<16) | ((dev as u32)<<11) | ((func as u32)<<8);
+                crate::arch::io::outl(0xCF8, addr);
+                let id = crate::arch::io::inl(0xCFC);
+                let vendor = (id & 0xFFFF) as u16;
+                if vendor == 0xFFFF { continue; }
+                let device = ((id >> 16) & 0xFFFF) as u16;
+                crate::arch::io::outl(0xCF8, addr | 0x08);
+                let classreg = crate::arch::io::inl(0xCFC);
+                let class = ((classreg >> 24) & 0xFF) as u8;
+                let (name, drv): (&str, &str) = match class {
+                    0x01 => ("Storage", "driver: ata/ahci/nvme OK"),
+                    0x02 => ("Red", "driver: net OK"),
+                    0x03 => ("Video", "driver: bga/vbe OK"),
+                    0x04 => ("Multimedia", match crate::audio::detected() { "ninguno" => "SIN driver de sonido", _ => "driver: audio OK" }),
+                    0x06 => ("Bridge", "n/a"),
+                    0x0C => ("USB/Serie", "driver: xhci/uhci OK"),
+                    _ => ("Desconocido", "SIN driver"),
+                };
+                v.push(format!("{:04X}:{:04X} {} - {}", vendor, device, name, drv));
+                if v.len() >= 9 { break; }
+            } } }
+            HW_LIST = Some(v);
+        }
+        HW_LIST.as_ref().unwrap()
+    }
+}
+
+/// Borra recursivamente un directorio (apps desinstaladas).
+fn rm_tree(path: &str) -> bool {
+    if crate::dos::int21::chdir_simple(path.as_bytes()).is_err() { return false; }
+    let mut names: [[u8;13]; 32] = [[0;13]; 32];
+    let mut lens = [0usize; 32];
+    let mut dirs = [false; 32];
+    let mut n = 0usize;
+    let _ = crate::dos::int21::for_each_cwd_entry(|e| {
+        if n >= 32 { return; }
+        let (nm, l) = e.short_name();
+        if l >= 2 && (&nm[..l] == b"." || &nm[..l] == b"..") { return; }
+        names[n][..l].copy_from_slice(&nm[..l]); lens[n] = l; dirs[n] = e.is_dir(); n += 1;
+    });
+    for k in 0..n {
+        let nm = &names[k][..lens[k]];
+        if dirs[k] { let sub = String::from_utf8_lossy(nm).into_owned(); let _ = rm_tree(&sub); }
+        else { let _ = crate::dos::int21::del_cwd(nm); }
+    }
+    let _ = crate::dos::int21::chdir_simple(b"..");
+    // ultimo componente -> rmdir
+    let mut last = [0u8; 13]; let mut ll = 0usize;
+    for part in path.as_bytes().split(|&c| c == b'\\' || c == b'/') { if !part.is_empty() { ll = part.len().min(12); last[..ll].copy_from_slice(&part[..ll]); } }
+    crate::dos::int21::rmdir_cwd(&last[..ll]).is_ok()
 }
 
 fn cwd_str() -> String {
@@ -465,24 +535,71 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
             App::Config => {
                 let (bg,fg,accent) = unsafe { (THEME_BG, THEME_FG, THEME_ACCENT) };
                 grfx2::rectfill(buf, c.x,c.y,c.w,c.h, bg);
-                draw_text_ascii(buf, c.x+10, c.y+10, "Configuracion L-SYSTEM", accent);
-                draw_text_ascii(buf, c.x+10, c.y+36, "[ES] [LATAM] [US] (click)", fg);
-                draw_text_ascii(buf, c.x+10, c.y+62, "[Oscuro] [Claro] (click)", fg);
-                draw_text_ascii(buf, c.x+10, c.y+90, &format!("Layout: {}", crate::input::keymap::layout_name()), fg);
-                draw_text_ascii(buf, c.x+10, c.y+112, "FS: FAT32 (R/W) + NTFS (lectura)", fg);
+                draw_text_ascii(buf, c.x+10, c.y+8, "Configuracion L-SYSTEM", accent);
+                // teclado
+                draw_text_ascii(buf, c.x+10, c.y+34, "Teclado:", fg);
+                for (i,lab) in ["ES","LATAM","US"].iter().enumerate() {
+                    let bx = c.x+90 + (i as i32)*70;
+                    grfx2::rectfill(buf, bx, c.y+32, if i==1 {56} else {40}, 18, accent);
+                    draw_text_ascii(buf, bx+6, c.y+34, lab, rgb(0xFF,0xFF,0xFF));
+                }
+                draw_text_ascii(buf, c.x+310, c.y+34, crate::input::keymap::layout_name(), fg);
+                // tema
+                draw_text_ascii(buf, c.x+10, c.y+58, "Tema:", fg);
+                grfx2::rectfill(buf, c.x+90, c.y+56, 64, 18, accent);
+                draw_text_ascii(buf, c.x+96, c.y+58, "Oscuro", rgb(0xFF,0xFF,0xFF));
+                grfx2::rectfill(buf, c.x+170, c.y+56, 56, 18, accent);
+                draw_text_ascii(buf, c.x+176, c.y+58, "Claro", rgb(0xFF,0xFF,0xFF));
+                // hora y zona horaria
+                draw_text_ascii(buf, c.x+10, c.y+82, &format!("Hora: {}  TZ:{}h", now_str(), unsafe { TZ_OFF }), fg);
+                grfx2::rectfill(buf, c.x+430, c.y+80, 40, 18, accent);
+                draw_text_ascii(buf, c.x+436, c.y+82, "-1h", rgb(0xFF,0xFF,0xFF));
+                grfx2::rectfill(buf, c.x+480, c.y+80, 40, 18, accent);
+                draw_text_ascii(buf, c.x+486, c.y+82, "+1h", rgb(0xFF,0xFF,0xFF));
+                // raton
+                let ms = crate::drivers::ps2::mouse_state();
+                draw_text_ascii(buf, c.x+10, c.y+106, &format!("Raton: x={} y={} botones={}", ms.x, ms.y, ms.buttons), fg);
+                // sonido
+                draw_text_ascii(buf, c.x+10, c.y+128, &format!("Sonido: {}", crate::audio::detected()), fg);
+                // hardware
+                draw_text_ascii(buf, c.x+10, c.y+152, "Hardware (PCI):", accent);
+                for (i,l) in hw_list().iter().enumerate() {
+                    draw_text_ascii(buf, c.x+18, c.y+170+(i as i32)*14, l, fg);
+                }
+                // desinstalar
+                draw_text_ascii(buf, c.x+10, c.y+306, "Apps del Store (X = desinstalar):", accent);
+                if let Some(v)=unsafe{SHORTCUTS.as_ref()} {
+                    for (i,sc) in v.iter().enumerate().take(2) {
+                        draw_text_ascii(buf, c.x+18, c.y+324+(i as i32)*18, &sc.name, fg);
+                        grfx2::rectfill(buf, c.x+c.w-42, c.y+322+(i as i32)*18, 24, 14, rgb(0xC0,0x30,0x30));
+                        draw_text_ascii(buf, c.x+c.w-36, c.y+322+(i as i32)*18, "X", rgb(0xFF,0xFF,0xFF));
+                    }
+                }
             }
             App::Hermes => { draw_hermes(buf, c, hermes); }
             App::Webamp => { draw_webamp(buf, c, webamp); }
         }
     }
 
-    // start menu
+    // start menu (organizado por categorias)
     if START_OPEN {
-        let my = buf.height - 40 - 220;
-        grfx2::rectfill_alpha(buf, 6, my, 260, 220, rgb(0xF0,0xF2,0xF6), 245);
-        grfx2::rect3d(buf, 6, my, 260, 220, rgb(0xFF,0xFF,0xFF), rgb(0x70,0x70,0x70));
-        let items=["Terminal","Explorer","Store","Config","Browser","Apagar"];
-        for (i,it) in items.iter().enumerate() { draw_text_ascii(buf, 20, my+16 + (i as i32)*30, it, rgb(0x20,0x20,0x20)); }
+        let rows = start_rows();
+        let ph = start_panel_h(rows.len());
+        let my = buf.height - 40 - ph;
+        grfx2::rectfill_alpha(buf, 6, my, 260, ph, rgb(0xF0,0xF2,0xF6), 245);
+        grfx2::rect3d(buf, 6, my, 260, ph, rgb(0xFF,0xFF,0xFF), rgb(0x70,0x70,0x70));
+        let mut y = my + 10;
+        for (t, idx) in rows {
+            match t {
+                0 => { draw_text_ascii(buf, 14, y, START_CATS[idx], rgb(0x00,0x60,0xA8)); }
+                1 => { let n = unsafe { SHORTCUTS.as_ref().unwrap()[idx].name.clone() }; draw_text_ascii(buf, 24, y, &n, rgb(0x20,0x20,0x20)); }
+                2 => { draw_text_ascii(buf, 14, y, "Configuracion", rgb(0x20,0x20,0x20)); }
+                3 => { draw_text_ascii(buf, 14, y, "Apagar", rgb(0xA0,0x20,0x20)); }
+                4 => { draw_text_ascii(buf, 14, y, "Terminal", rgb(0x20,0x20,0x20)); }
+                _ => { draw_text_ascii(buf, 14, y, "Explorer", rgb(0x20,0x20,0x20)); }
+            }
+            y += 22;
+        }
     }
 }
 
@@ -538,23 +655,40 @@ unsafe fn draw_text_ascii(buf:&mut OzoneBuffer, x:i32, y:i32, s:&str, color:u32)
 
 fn hit_start(x:i32,y:i32,w:i32,h:i32)->bool{ x>=6 && x<=92 && y>=h-34 && y<=h-6 }
 fn hit_window(i:usize,x:i32,y:i32)->bool{ unsafe{ let g=WINS[i].g; WINS[i].visible && x>=g.x && x<g.x+g.w && y>=g.y && y<g.y+g.h } }
-fn start_item_at(x:i32,y:i32,h:i32)->Option<usize>{ let my=h-40-220; if x<6||x>266||y<my||y>my+220 {return None;} let idx=((y-(my+10))/30).max(0) as usize; if idx<6 {Some(idx)} else {None} }
+const START_CATS: [&str; 5] = ["Juegos", "Aplicaciones", "Herramientas", "Internet", "Multimedia"];
+
+/// Filas del menu de inicio: (tipo, indice).
+/// 0=cabecera de categoria, 1=acceso directo, 2=Configuracion, 3=Apagar, 4=Terminal, 5=Explorer
+fn start_rows() -> Vec<(u8, usize)> {
+    let mut v: Vec<(u8, usize)> = Vec::new();
+    let n = unsafe { SHORTCUTS.as_ref().map(|x| x.len()).unwrap_or(0) };
+    for (ci, cat) in START_CATS.iter().enumerate() {
+        v.push((0, ci));
+        for k in 0..n {
+            if unsafe { SHORTCUTS.as_ref().unwrap()[k].category.as_str() } == *cat { v.push((1, k)); }
+        }
+    }
+    v.push((4, 0)); // Terminal
+    v.push((5, 0)); // Explorer
+    v.push((2, 0)); // Configuracion
+    v.push((3, 0)); // Apagar
+    v
+}
+fn start_panel_h(rows: usize) -> i32 { (rows as i32) * 22 + 20 }
+fn start_action_at(x: i32, y: i32, fb_h: i32) -> Option<(u8, usize)> {
+    let rows = start_rows();
+    let ph = start_panel_h(rows.len());
+    let my = fb_h - 40 - ph;
+    if x < 6 || x > 266 || y < my || y > my + ph { return None; }
+    let idx = ((y - (my + 10)) / 22) as usize;
+    rows.get(idx).copied()
+}
 
 fn launch_links() {
     let _ = crate::dos::int21::chdir_simple(b"\\LINKS");
     let mut buf=[0u8;512];
     if let Ok(n)=crate::dos::int21::read_file_cwd(b"LINKS.EXE", &mut buf) { let _=n; }
     let _ = crate::dos::int21::chdir_simple(b"\\");
-}
-fn start_action_at(mx:i32,my:i32,fb_h:i32)->Option<usize>{
-    let panel_y = fb_h-36-8-7*28-10;
-    let y0 = panel_y+6;
-    if mx < 14 || mx > 222 { return None; }
-    for i in 0..7usize {
-        let y = y0 + (i as i32)*28;
-        if my>=y && my<=y+24 { return Some(i); }
-    }
-    None
 }
 
 pub fn run(fb: &mut Framebuffer) -> ! {
@@ -635,17 +769,18 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                 let (w,h)=(fb.width() as i32, fb.height() as i32);
                 if hit_start(mx,my,w,h) { unsafe{ START_OPEN=!START_OPEN; } need_redraw=true; }
                 else if unsafe{START_OPEN} {
-                    if let Some(it)=start_action_at(mx,my,h) {
+                    if let Some((t, idx))=start_action_at(mx,my,h) {
                         unsafe{ START_OPEN=false; }
-                        match it {
-                            0=>unsafe{WINS[0].visible=true; bring_front(0);},
-                            1=>unsafe{WINS[1].visible=true; ls_into(&mut fs); bring_front(1);},
-                            2=>unsafe{WINS[2].visible=true; bring_front(2);},
-                            3=>unsafe{WINS[3].visible=true; bring_front(3);},
-                            4=>unsafe{WINS[4].visible=true; bring_front(4);},
-                            5=>{ let mut sp=SerialPort::com1(); let _=core::fmt::Write::write_str(&mut sp, "[ACPI] Shutdown solicitado desde menu L-SYSTEM\n"); crate::drivers::acpi::shutdown(); }
-                            6=>{ let mut sp=SerialPort::com1(); let _=core::fmt::Write::write_str(&mut sp, "[ACPI] Reboot solicitado desde menu L-SYSTEM\n"); crate::drivers::acpi::reboot(); }
-                            _=>{}
+                        match t {
+                            1 => {
+                                let target = unsafe { SHORTCUTS.as_ref().and_then(|v| v.get(idx)).map(|s| s.target.clone()) };
+                                if let Some(tg) = target { unsafe{ WINS[0].visible=true; bring_front(0); } run_dos_file(&tg, &mut term); }
+                            }
+                            2 => unsafe{ WINS[3].visible=true; bring_front(3); },
+                            3 => { let mut sp=SerialPort::com1(); let _=core::fmt::Write::write_str(&mut sp, "[ACPI] Shutdown solicitado desde menu L-SYSTEM\n"); crate::drivers::acpi::shutdown(); }
+                            4 => unsafe{ WINS[0].visible=true; bring_front(0); },
+                            5 => unsafe{ WINS[1].visible=true; ls_into(&mut fs); bring_front(1); },
+                            _ => {}
                         }
                         need_redraw=true;
                     } else { unsafe{START_OPEN=false;} need_redraw=true; }
@@ -717,11 +852,42 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                                 }
                             } else if WINS[i].app==App::Config {
                                 let c=g.client_rect();
-                                if mx>=c.x+10 && mx<=c.x+90 && my>=c.y+36 && my<=c.y+54 { crate::input::keymap::set_layout(crate::input::keymap::KeyboardLayout::EsSpain); fs.status=String::from("Layout ES"); THEME_ACCENT=rgb(0x00,0x78,0xD4); }
-                                if mx>=c.x+100 && mx<=c.x+180 && my>=c.y+36 && my<=c.y+54 { crate::input::keymap::set_layout(crate::input::keymap::KeyboardLayout::EsLatam); fs.status=String::from("Layout LATAM"); THEME_ACCENT=rgb(0x00,0xA0,0x6A); }
-                                if mx>=c.x+190 && mx<=c.x+270 && my>=c.y+36 && my<=c.y+54 { crate::input::keymap::set_layout(crate::input::keymap::KeyboardLayout::UsQwerty); fs.status=String::from("Layout US"); THEME_ACCENT=rgb(0x6A,0x4C,0xC4); }
-                                if mx>=c.x+10 && mx<=c.x+150 && my>=c.y+80 && my<=c.y+104 { THEME_BG=rgb(0x1E,0x1E,0x24); THEME_FG=rgb(0xEE,0xEE,0xEE); fs.status=String::from("Tema oscuro"); }
-                                if mx>=c.x+160 && mx<=c.x+300 && my>=c.y+80 && my<=c.y+104 { THEME_BG=rgb(0xF3,0xF4,0xF8); THEME_FG=rgb(0x20,0x20,0x20); fs.status=String::from("Tema claro"); }
+                                // teclado
+                                if my>=c.y+32 && my<=c.y+50 {
+                                    if mx>=c.x+90 && mx<=c.x+130 { crate::input::keymap::set_layout(crate::input::keymap::KeyboardLayout::EsSpain); THEME_ACCENT=rgb(0x00,0x78,0xD4); }
+                                    else if mx>=c.x+160 && mx<=c.x+216 { crate::input::keymap::set_layout(crate::input::keymap::KeyboardLayout::EsLatam); THEME_ACCENT=rgb(0x00,0xA0,0x6A); }
+                                    else if mx>=c.x+230 && mx<=c.x+270 { crate::input::keymap::set_layout(crate::input::keymap::KeyboardLayout::UsQwerty); THEME_ACCENT=rgb(0x6A,0x4C,0xC4); }
+                                }
+                                // tema
+                                if my>=c.y+56 && my<=c.y+74 {
+                                    if mx>=c.x+90 && mx<=c.x+154 { THEME_BG=rgb(0x1E,0x1E,0x24); THEME_FG=rgb(0xEE,0xEE,0xEE); }
+                                    else if mx>=c.x+170 && mx<=c.x+226 { THEME_BG=rgb(0xF3,0xF4,0xF8); THEME_FG=rgb(0x20,0x20,0x20); }
+                                }
+                                // zona horaria
+                                if my>=c.y+80 && my<=c.y+98 {
+                                    if mx>=c.x+430 && mx<=c.x+470 { unsafe { TZ_OFF -= 1; } }
+                                    else if mx>=c.x+480 && mx<=c.x+520 { unsafe { TZ_OFF += 1; } }
+                                }
+                                // desinstalar
+                                if my>=c.y+318 && my<=c.y+354 {
+                                    let row = ((my - (c.y+322)) / 18) as usize;
+                                    if mx>=c.x+c.w-42 && mx<=c.x+c.w-18 {
+                                        let info = unsafe { SHORTCUTS.as_ref().and_then(|v| v.get(row)).map(|s| (s.target.clone(), )) };
+                                        if let Some((target,)) = info {
+                                            let dir = match target.rfind('\\') { Some(k) => String::from(&target[..k]), None => target.clone() };
+                                            let id = match dir.rfind('\\') { Some(k) => String::from(&dir[k+1..]), None => dir.clone() };
+                                            let _ = crate::dos::int21::chdir_simple(b"\\DESKTOP");
+                                            let mut lnk = id.clone(); lnk.push_str(".LNK");
+                                            let _ = crate::dos::int21::del_cwd(lnk.as_bytes());
+                                            let _ = crate::dos::int21::chdir_simple(b"\\");
+                                            let okdel = rm_tree(&dir);
+                                            shortcuts_load();
+                                            fs.status = if okdel { format!("Desinstalado {}", id) } else { format!("Parcial: {}", id) };
+                                            let mut sp=SerialPort::com1(); let _=write!(sp, "[UNINSTALL] {} -> {}\n", id, okdel);
+                                            need_redraw = true;
+                                        }
+                                    }
+                                }
                             } else if WINS[i].app==App::Hermes {
                                 let c=g.client_rect();
                                 if my>=c.y+8 && my<=c.y+32 {
@@ -742,12 +908,12 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                                 }
                                 // boton Instalar (paquete seleccionado)
                                 if mx>=c.x+12 && mx<=c.x+160 && my>=c.y+c.h-52 && my<=c.y+c.h-28 {
-                                    let sel = unsafe { STORE_ITEMS.as_ref().and_then(|v| v.get(STORE_SEL)).map(|it| (it.id.clone(), it.name.clone(), it.url.clone())) };
+                                    let sel = unsafe { STORE_ITEMS.as_ref().and_then(|v| v.get(STORE_SEL)).map(|it| (it.id.clone(), it.name.clone(), it.category.clone(), it.url.clone())) };
                                     match sel {
-                                        Some((id, name, url)) if !url.is_empty() => {
+                                        Some((id, name, category, url)) if !url.is_empty() => {
                                             fs.status = String::from("Instalando paquete...");
                                             unsafe { STORE_PROGRESS = 10; }
-                                            let nfiles = crate::net::store_selftest::install_package(&id, &name, &url);
+                                            let nfiles = crate::net::store_selftest::install_package(&id, &name, &category, &url);
                                             if nfiles > 0 {
                                                 unsafe { STORE_PROGRESS = 100; }
                                                 fs.status = format!("Instalado {} ({} archivos)", id, nfiles);

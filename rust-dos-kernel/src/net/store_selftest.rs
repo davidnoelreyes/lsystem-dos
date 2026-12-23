@@ -92,7 +92,7 @@ pub fn fetch_catalog(out: &mut [u8]) -> Option<usize> {
 
 /// Descarga e instala un paquete `id` por URL en C:\APPS\<ID> y crea el
 /// acceso directo C:\DESKTOP\<ID>.LNK (NAME|TARGET). Devuelve archivos extraidos.
-pub fn install_package(id: &str, name: &str, url: &str) -> usize {
+pub fn install_package(id: &str, name: &str, category: &str, url: &str) -> usize {
     let mut s = crate::arch::serial::SerialPort::com1();
     ensure_nic();
     static mut ZBUF: [u8; 64*1024] = [0; 64*1024];
@@ -103,10 +103,13 @@ pub fn install_package(id: &str, name: &str, url: &str) -> usize {
     };
     let _ = writeln!(s, "[OK] Store GUI: paquete descargado ({} bytes) {}", zn, url);
     let idu = id.to_ascii_uppercase();
-    // C:\APPS\<ID>
+    let catu = if category.is_empty() { alloc::string::String::from("Aplicaciones") } else { category.to_ascii_uppercase() };
+    // C:\APPS\<CATEGORIA>\<ID>
     let _ = crate::dos::int21::chdir_simple(b"\\");
     let _ = crate::dos::int21::mkdir_cwd(b"APPS");
     let _ = crate::dos::int21::chdir_simple(b"APPS");
+    let _ = crate::dos::int21::mkdir_cwd(catu.as_bytes());
+    let _ = crate::dos::int21::chdir_simple(catu.as_bytes());
     let _ = crate::dos::int21::mkdir_cwd(idu.as_bytes());
     let _ = crate::dos::int21::chdir_simple(idu.as_bytes());
     let files = extract_zip_store(&zip[..zn]);
@@ -126,9 +129,10 @@ pub fn install_package(id: &str, name: &str, url: &str) -> usize {
         let _ = crate::dos::int21::mkdir_cwd(b"DESKTOP");
         let _ = crate::dos::int21::chdir_simple(b"DESKTOP");
         let mut lnk = alloc::format!("{}.LNK", idu);
-        let mut target = alloc::format!("C:\\APPS\\{}", idu); target.push('\\');
+        let mut target = alloc::format!("C:\\APPS\\{}\\", catu);
+        target.push_str(&idu); target.push('\\');
         for k in 0..exe_len { target.push(exe[k] as char); }
-        let content = alloc::format!("{}|{}", name, target);
+        let content = alloc::format!("{}|{}|{}", name, target, catu);
         let _ = crate::dos::int21::write_text_cwd(lnk.as_bytes(), content.as_bytes());
         lnk.clear();
         let _ = writeln!(s, "[OK] Store GUI: acceso directo C:\\DESKTOP: {}", content);

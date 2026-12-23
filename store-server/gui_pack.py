@@ -172,7 +172,7 @@ class PackagerGUI(tk.Tk):
         row = self._add_entry_row(frm, row, "ID del paquete (ej. heretic):", self.vars["id"])
         row = self._add_entry_row(frm, row, "Nombre visible:", self.vars["name"])
         row = self._add_entry_row(frm, row, "Versión:", self.vars["version"])
-        row = self._add_combo_row(frm, row, "Categoría:", self.vars["category"], ["Games", "Apps", "Tools", "Demos", "Drivers"])
+        row = self._add_combo_row(frm, row, "Categoría:", self.vars["category"], ["Juegos", "Aplicaciones", "Herramientas", "Internet",  "Multimedia"])
         row = self._add_combo_row(frm, row, "Arquitectura:", self.vars["arch"], ["emu86", "djgpp_pm"])
         row = self._add_entry_row(frm, row, "Directorio instalación DOS:", self.vars["install_dir"])
         row = self._add_exe_row(frm, row, "Ejecutable principal:", self.vars["executable"])
