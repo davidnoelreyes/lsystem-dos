@@ -91,10 +91,13 @@ fn store_parse(body: &str, origen: &str) {
 /// Carga sincrona del catalogo (para el comando STORE del Terminal).
 fn store_load_sync() {
     if unsafe { STORE_ITEMS.is_some() } { return; }
-    let mut buf = [0u8; 32*1024];
-    match crate::net::store_selftest::fetch_catalog(&mut buf) {
-        Some(n) => store_parse(core::str::from_utf8(&buf[..n]).unwrap_or(""), "del servidor"),
-        None => { unsafe { STORE_MSG = Some(String::from("Sin red: catalogo no disponible")); } }
+    // buffer estatico (evita overflow de stack con TCG)
+    static mut CAT_SCRATCH: [u8; 32*1024] = [0u8; 32*1024];
+    unsafe {
+        match crate::net::store_selftest::fetch_catalog(&mut CAT_SCRATCH) {
+            Some(n) => store_parse(core::str::from_utf8(&CAT_SCRATCH[..n]).unwrap_or(""), "del servidor"),
+            None => { STORE_MSG = Some(String::from("Sin red: catalogo no disponible")); }
+        }
     }
 }
 
@@ -102,18 +105,6 @@ fn store_load() {
     if unsafe { STORE_ITEMS.is_some() } { return; }
     unsafe { PENDING_CATALOG = true; }
     return;
-    #[allow(unreachable_code)]
-    let mut buf = [0u8; 32*1024];
-    match crate::net::store_selftest::fetch_catalog(&mut buf) {
-        Some(n) => store_parse(core::str::from_utf8(&buf[..n]).unwrap_or(""), "del servidor"),
-        None => {
-            // Store local en la propia imagen FAT
-            match crate::dos::int21::read_file_path(b"C:\\STORE\\CATALOG.JS", &mut buf) {
-                Ok(n) if n > 10 => store_parse(core::str::from_utf8(&buf[..n]).unwrap_or(""), "local"),
-                _ => { unsafe { STORE_MSG = Some(String::from("Sin red ni catalogo local")); } }
-            }
-        }
-    }
 }
 static mut ICONS: [(i32,i32);6] = [(24,24),(24,96),(24,168),(24,240),(24,312),(24,384)];
 struct Shortcut { name: String, target: String, category: String }
@@ -924,10 +915,13 @@ pub fn run(fb: &mut Framebuffer) -> ! {
         // tareas diferidas del Store (no bloquean el repintado previo)
         if unsafe { PENDING_CATALOG } {
             unsafe { PENDING_CATALOG = false; }
-            let mut buf = [0u8; 32*1024];
-            match crate::net::store_selftest::fetch_catalog(&mut buf) {
-                Some(n) => store_parse(core::str::from_utf8(&buf[..n]).unwrap_or(""), "del servidor"),
-                None => { unsafe { STORE_MSG = Some(String::from("Sin red: catalogo no disponible")); } }
+            // buffer estatico (evita overflow de stack con TCG)
+            static mut CAT_SCRATCH: [u8; 32*1024] = [0u8; 32*1024];
+            unsafe {
+                match crate::net::store_selftest::fetch_catalog(&mut CAT_SCRATCH) {
+                    Some(n) => store_parse(core::str::from_utf8(&CAT_SCRATCH[..n]).unwrap_or(""), "del servidor"),
+                    None => { STORE_MSG = Some(String::from("Sin red: catalogo no disponible")); }
+                }
             }
             need_redraw = true;
         }
