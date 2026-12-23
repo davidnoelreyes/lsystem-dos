@@ -1637,6 +1637,56 @@ pub fn dispatch(regs: &mut Regs) {
             else if regs.al() == 1 { ok(regs, 0); } // set: aceptado
             else { fail(regs, ERR_FUNC); }
         }
+        0x18 => { regs.set_al(0); } // NUL
+        0x1D | 0x1E | 0x1F | 0x20 => { regs.set_al(0); } // parametros de dispositivo FCB
+        0x5D => { // SERVER CALL / SDA
+            match regs.al() {
+                0x06 => { // direccion del Swappable Data Area
+                    if crate::dos::emu86::session_active() {
+                        regs.ds = crate::dos::emu86::SCRATCH_SEG as u64;
+                        regs.rsi = 0x80;
+                    } else { regs.ds = 0; regs.rsi = 0; }
+                    ok(regs, 0);
+                }
+                _ => { ok(regs, 0); } // resto: aceptado (sin red)
+            }
+        }
+        0x63 => { // DBCS (tabla de lead bytes: SBCS = vacia)
+            if regs.al() == 0 {
+                if crate::dos::emu86::session_active() {
+                    crate::dos::emu86::poke_linear(((crate::dos::emu86::SCRATCH_SEG as usize) << 4) + 0xC0, &[0u8]);
+                    regs.ds = crate::dos::emu86::SCRATCH_SEG as u64;
+                    regs.rsi = 0xC0;
+                } else { regs.ds = 0; regs.rsi = 0; }
+                ok(regs, 0);
+            } else { ok(regs, 0); } // set: aceptado
+        }
+        0x65 => { // EXTENDED COUNTRY INFO
+            let addr = far_ptr(regs.ds, regs.dx());
+            let mut info = [0u8; 0x26];
+            info[0..2].copy_from_slice(&0x24u16.to_le_bytes()); // longitud siguiente
+            info[2..4].copy_from_slice(&1u16.to_le_bytes());    // pais
+            info[4..6].copy_from_slice(&437u16.to_le_bytes());  // code page
+            write_mem_abs(addr, &info);
+            ok(regs, 0);
+        }
+        0x66 => { // GLOBAL CODE PAGE
+            match regs.al() {
+                1 => { regs.set_bx(437); regs.set_dx(437); ok(regs, 0); }
+                2 => { ok(regs, 0); } // set: aceptado
+                _ => fail(regs, ERR_FUNC),
+            }
+        }
+        0x8F => { // GET COUNTRY (via AL)
+            let addr = far_ptr(regs.ds, regs.dx());
+            let mut info = [0u8; 34];
+            info[0..2].copy_from_slice(&1u16.to_le_bytes());
+            info[2..4].copy_from_slice(&437u16.to_le_bytes());
+            info[13..15].copy_from_slice(b"/\0");
+            info[15..17].copy_from_slice(b":\0");
+            write_mem_abs(addr, &info);
+            regs.set_bx(1); ok(regs, 1);
+        }
         0x47 => {
             // GET CWD (DL=drive, DS:SI=64-byte buffer)
             let s = unsafe { state() };

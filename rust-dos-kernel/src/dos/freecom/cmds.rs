@@ -217,8 +217,8 @@ pub fn exec(line: &str, env: &mut Env, io: &mut Io) -> i32 {
         }
         "MEM" => { io.putln("Memoria convencional: 640K"); io.putln("Heap kernel FreeList: 8MB (OK)"); 0 }
         "TRUENAME" => { if arg.is_empty(){ io.putln("C:\\"); } else { let mut l=String::new(); let _=write!(l,"C:\\{}",arg); io.putln(&l);} 0 }
-        "DATE" => { io.putln("Fecha actual: Sat 12-19-2026"); 0 }
-        "TIME" => { io.putln("Hora actual: 00:00:00.00"); 0 }
+        "DATE" => { let r = crate::drivers::rtc::read(); let mut l = String::new(); let _ = write!(l, "Fecha actual: {:02}-{:02}-{:04}", r.day, r.month, r.year); io.putln(&l); 0 }
+        "TIME" => { let r = crate::drivers::rtc::read(); let mut l = String::new(); let _ = write!(l, "Hora actual: {:02}:{:02}:{:02}", r.hour, r.minute, r.second); io.putln(&l); 0 }
         "VOL" => { io.putln(" El volumen de la unidad C es L-SYSTEM"); 0 }
         "HELP" => { io.putln("Comandos: DIR CD MD RD COPY DEL REN TYPE VER CLS SET PATH PROMPT ECHO MEM TRUENAME DATE TIME VOL EXIT HELP"); 0 }
         "EXIT" => { 2 }
