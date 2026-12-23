@@ -1,4 +1,5 @@
 ; API.COM - ejercita funciones INT 21h portadas del kernel FreeDOS (nasm)
+        cpu 8086
         BITS 16
         ORG 0x100
 start:

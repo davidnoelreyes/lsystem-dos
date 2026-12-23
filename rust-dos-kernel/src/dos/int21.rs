@@ -795,6 +795,255 @@ fn alloc_handle(state: &mut DosState, entry: DirEntry, flags: u8) -> DosResult<u
     Err(ERR_ACCESS)
 }
 
+// ---------------------------- FCB (portado de fcbfns.c de FreeDOS) ----------
+const FCB_NAME: usize = 0x01;
+const FCB_BLOCK: usize = 0x0C;
+const FCB_RECSZ: usize = 0x0E;
+const FCB_SIZE: usize = 0x10;
+const FCB_DATE: usize = 0x14;
+const FCB_TIME: usize = 0x16;
+const FCB_CREC: usize = 0x20;
+const FCB_RREC: usize = 0x21;
+
+fn m_rd8(a: usize) -> u8 { unsafe { core::ptr::read_volatile(a as *const u8) } }
+fn m_rd16(a: usize) -> u16 { m_rd8(a) as u16 | ((m_rd8(a + 1) as u16) << 8) }
+fn m_rd32(a: usize) -> u32 { m_rd16(a) as u32 | ((m_rd16(a + 2) as u32) << 16) }
+fn m_wr8(a: usize, v: u8) { unsafe { core::ptr::write_volatile(a as *mut u8, v) } }
+fn m_wr16(a: usize, v: u16) { m_wr8(a, v as u8); m_wr8(a + 1, (v >> 8) as u8) }
+fn m_wr32(a: usize, v: u32) { m_wr16(a, v as u16); m_wr16(a + 2, (v >> 16) as u16) }
+
+fn fcb_name83(a: usize) -> [u8; 11] {
+    let mut n = [b' '; 11];
+    for i in 0..11 { n[i] = m_rd8(a + FCB_NAME + i); }
+    n
+}
+fn fcb_check_drive(a: usize) -> bool { let d = m_rd8(a); d == 0 || d == 3 } // solo C:
+fn n83_to_ascii(n83: &[u8; 11]) -> ([u8; 13], usize) {
+    let mut o = [0u8; 13];
+    let mut n = 0usize;
+    let mut ne = 8usize;
+    while ne > 0 && n83[ne - 1] == b' ' { ne -= 1; }
+    for i in 0..ne { o[n] = n83[i]; n += 1; }
+    let mut ee = 3usize;
+    while ee > 0 && n83[8 + ee - 1] == b' ' { ee -= 1; }
+    if ee > 0 { o[n] = b'.'; n += 1; for i in 0..ee { o[n] = n83[8 + i]; n += 1; } }
+    (o, n)
+}
+fn fcb_pattern(a: usize) -> ([u8; 13], usize) {
+    let n83 = fcb_name83(a);
+    let mut out = [0u8; 13];
+    let mut n = 0usize;
+    let mut ne = 8usize;
+    while ne > 0 && n83[ne - 1] == b' ' { ne -= 1; }
+    for i in 0..ne { out[n] = n83[i]; n += 1; }
+    let mut ee = 3usize;
+    while ee > 0 && n83[8 + ee - 1] == b' ' { ee -= 1; }
+    if ee > 0 { out[n] = b'.'; n += 1; for i in 0..ee { out[n] = n83[8 + i]; n += 1; } }
+    if n == 0 { out[0] = b'*'; n = 1; }
+    (out, n)
+}
+fn dos_packed_date(s: &DosState) -> u16 {
+    (((s.date.year.saturating_sub(1980)) as u16) << 9) | (((s.date.month as u16) & 0xF) << 5) | ((s.date.day as u16) & 0x1F)
+}
+fn dos_packed_time(s: &DosState) -> u16 {
+    (((s.clock.hour as u16) & 0x1F) << 11) | (((s.clock.minute as u16) & 0x3F) << 5) | ((s.clock.second as u16 / 2) & 0x1F)
+}
+fn fcb_set_entry(a: usize, e: &DirEntry) {
+    m_wr32(a + FCB_SIZE, e.size);
+    let s = unsafe { state() };
+    m_wr16(a + FCB_DATE, dos_packed_date(s));
+    m_wr16(a + FCB_TIME, dos_packed_time(s));
+}
+fn fcb_recsz(a: usize) -> u32 { let r = m_rd16(a + FCB_RECSZ); if r == 0 { 128 } else { r as u32 } }
+
+fn fcb_open(regs: &mut Regs, create: bool) {
+    let a = far_ptr(regs.ds, regs.dx());
+    if !fcb_check_drive(a) { regs.set_al(0xFF); return; }
+    let n83 = fcb_name83(a);
+    let parent = unsafe { state().cwd };
+    if create {
+        match with_fat(|f| f.create_file(parent, n83, ATTR_ARCHIVE)) {
+            Ok(e) => { fcb_set_entry(a, &e); m_wr16(a + FCB_BLOCK, 0); m_wr8(a + FCB_CREC, 0); regs.set_al(0); }
+            Err(_) => regs.set_al(0xFF),
+        }
+    } else {
+        let (nm, nl) = n83_to_ascii(&n83);
+        match unsafe { find_in_dir(fat(), parent, &nm[..nl]) } {
+            Some(e) => { fcb_set_entry(a, &e); m_wr16(a + FCB_BLOCK, 0); m_wr8(a + FCB_CREC, 0); regs.set_al(0); }
+            None => regs.set_al(0xFF),
+        }
+    }
+}
+
+fn fcb_close(regs: &mut Regs) {
+    let a = far_ptr(regs.ds, regs.dx());
+    if !fcb_check_drive(a) { regs.set_al(0xFF); return; }
+    let n83 = fcb_name83(a);
+    let (nm, nl) = n83_to_ascii(&n83);
+    if let Some(e) = unsafe { find_in_dir(fat(), state().cwd, &nm[..nl]) } { fcb_set_entry(a, &e); }
+    regs.set_al(0);
+}
+
+fn fcb_find(regs: &mut Regs, first: bool) {
+    let a = far_ptr(regs.ds, regs.dx());
+    if !fcb_check_drive(a) { regs.set_al(0xFF); return; }
+    if first {
+        let (pat, plen) = fcb_pattern(a);
+        let mut find = FindState::new();
+        find.active = true;
+        find.dir = unsafe { state().cwd };
+        find.pattern[..plen].copy_from_slice(&pat[..plen]);
+        find.pattern_len = plen;
+        find.attr_mask = crate::fs::fat::ATTR_READ_ONLY | crate::fs::fat::ATTR_HIDDEN | crate::fs::fat::ATTR_SYSTEM | ATTR_DIRECTORY | ATTR_ARCHIVE;
+        find.index = 0;
+        unsafe { state().find = find };
+    }
+    match find_next_entry(unsafe { state() }) {
+        Ok(e) => { fill_fcb_dta(&e, a); regs.set_al(0); }
+        Err(_) => regs.set_al(0xFF),
+    }
+}
+
+fn fill_fcb_dta(e: &DirEntry, fcb_a: usize) {
+    let dta = unsafe { state().dta };
+    m_wr8(dta, 0); // unidad por defecto
+    let mut o = dta + 1;
+    for i in 0..11 { m_wr8(o + i, e.name83[i]); }
+    o += 11;
+    m_wr8(o, e.attr); o += 1;
+    m_wr8(o, 0); o += 1;      // case
+    m_wr16(o, 0); o += 2;     // crtimems
+    m_wr16(o, 0); o += 2;     // crtime
+    m_wr16(o, 0); o += 2;     // crdate
+    m_wr16(o, 0); o += 2;     // accdate
+    m_wr16(o, 0); o += 2;     // start_high
+    let s = unsafe { state() };
+    m_wr16(o, dos_packed_time(s)); o += 2;
+    m_wr16(o, dos_packed_date(s)); o += 2;
+    m_wr16(o, e.first_cluster as u16); o += 2;
+    m_wr32(o, e.size);
+    let _ = fcb_a;
+}
+
+fn fcb_delete(regs: &mut Regs) {
+    let a = far_ptr(regs.ds, regs.dx());
+    if !fcb_check_drive(a) { regs.set_al(0xFF); return; }
+    let (pat, plen) = fcb_pattern(a);
+    let parent = unsafe { state().cwd };
+    let mut victims: [Option<DirEntry>; 32] = [None; 32];
+    let mut n = 0usize;
+    let _ = with_fat(|f| f.for_each_dir_entry(parent, |e| {
+        if n < 32 && !e.is_dir() && !e.is_volume_label() && pattern_match(&pat[..plen], e) { victims[n] = Some(*e); n += 1; }
+    }));
+    let mut deleted = 0usize;
+    for slot in victims.iter().flatten() {
+        if with_fat(|f| f.delete_entry(slot)).is_ok() { deleted += 1; }
+    }
+    regs.set_al(if deleted > 0 { 0 } else { 0xFF });
+}
+
+fn fcb_rename(regs: &mut Regs) {
+    let a = far_ptr(regs.ds, regs.dx());
+    if !fcb_check_drive(a) { regs.set_al(0xFF); return; }
+    let old83 = fcb_name83(a);
+    let mut new83 = [b' '; 11];
+    for i in 0..11 { new83[i] = m_rd8(a + 0x11 + i); }
+    let parent = unsafe { state().cwd };
+    let (onm, onl) = n83_to_ascii(&old83);
+    match unsafe { find_in_dir(fat(), parent, &onm[..onl]) } {
+        Some(mut e) => match with_fat(|f| f.rename_entry(&mut e, new83)) {
+            Ok(_) => regs.set_al(0),
+            Err(_) => regs.set_al(0xFF),
+        },
+        None => regs.set_al(0xFF),
+    }
+}
+
+fn fcb_rw_at(a: usize, entry: &mut DirEntry, pos: u32, recsz: u32, write: bool) -> u8 {
+    let dta = unsafe { state().dta };
+    let chunk = core::cmp::min(recsz, 128) as usize;
+    let mut tmp = [0u8; 128];
+    if write {
+        for i in 0..chunk { tmp[i] = m_rd8(dta + i); }
+        match with_fat(|f| f.write_file(entry, pos, &tmp[..chunk])) {
+            Ok(n) if n == chunk => 0,
+            Ok(n) => { let mut sp = crate::arch::serial::SerialPort::com1(); let _ = core::fmt::Write::write_fmt(&mut sp, format_args!("[FCB] write corto {} de {}\n", n, chunk)); 1 }
+            Err(e) => { let mut sp = crate::arch::serial::SerialPort::com1(); let _ = core::fmt::Write::write_fmt(&mut sp, format_args!("[FCB] write error {:?}\n", e)); 1 }
+        }
+    } else {
+        match with_fat(|f| f.read_file(entry, pos, &mut tmp[..chunk])) {
+            Ok(n) if n == chunk => { for i in 0..chunk { m_wr8(dta + i, tmp[i]); } 0 }
+            Ok(0) => 1,
+            Ok(n) => { for i in 0..n { m_wr8(dta + i, tmp[i]); } 3 }
+            Err(_) => 1,
+        }
+    }
+}
+
+fn fcb_rw(regs: &mut Regs, write: bool, random: bool) {
+    let a = far_ptr(regs.ds, regs.dx());
+    if !fcb_check_drive(a) { regs.set_al(0xFF); return; }
+    let n83 = fcb_name83(a);
+    let parent = unsafe { state().cwd };
+    let (nm, nl) = n83_to_ascii(&n83);
+    let mut entry = match unsafe { find_in_dir(fat(), parent, &nm[..nl]) } { Some(e) => e, None => { regs.set_al(1); return; } };
+    let recsz = fcb_recsz(a);
+    if random {
+        let rec = m_rd32(a + FCB_RREC);
+        let al = fcb_rw_at(a, &mut entry, rec.wrapping_mul(recsz), recsz, write);
+        regs.set_al(al);
+        if al != 1 { m_wr32(a + FCB_RREC, rec.wrapping_add(1)); }
+    } else {
+        let block = m_rd16(a + FCB_BLOCK) as u32;
+        let crec = m_rd8(a + FCB_CREC) as u32;
+        let rec = block.wrapping_mul(128).wrapping_add(crec);
+        let al = fcb_rw_at(a, &mut entry, rec.wrapping_mul(recsz), recsz, write);
+        regs.set_al(al);
+        if al == 0 || al == 3 {
+            let mut cr = crec + 1;
+            if cr >= 128 { cr = 0; m_wr16(a + FCB_BLOCK, (block as u16).wrapping_add(1)); }
+            m_wr8(a + FCB_CREC, cr as u8);
+        }
+    }
+}
+
+fn fcb_block(regs: &mut Regs, write: bool) {
+    let a = far_ptr(regs.ds, regs.dx());
+    if !fcb_check_drive(a) { regs.set_al(0xFF); return; }
+    let n83 = fcb_name83(a);
+    let parent = unsafe { state().cwd };
+    let (nm, nl) = n83_to_ascii(&n83);
+    let mut entry = match unsafe { find_in_dir(fat(), parent, &nm[..nl]) } { Some(e) => e, None => { regs.set_al(1); return; } };
+    let recsz = fcb_recsz(a);
+    let start = m_rd32(a + FCB_RREC);
+    let want = regs.cx() as u32;
+    let mut done = 0u32;
+    while done < want {
+        let al = fcb_rw_at(a, &mut entry, start.wrapping_add(done).wrapping_mul(recsz), recsz, write);
+        if al == 1 { break; }
+        done += 1;
+    }
+    m_wr32(a + FCB_RREC, start.wrapping_add(done));
+    regs.set_cx(done as u16);
+    regs.set_al(if done == want { 0 } else { 1 });
+}
+
+fn fcb_get_size(regs: &mut Regs) {
+    let a = far_ptr(regs.ds, regs.dx());
+    let size = m_rd32(a + FCB_SIZE);
+    let recsz = fcb_recsz(a);
+    m_wr32(a + FCB_RREC, size / recsz);
+    regs.set_al(0);
+}
+
+fn fcb_set_random(regs: &mut Regs) {
+    let a = far_ptr(regs.ds, regs.dx());
+    let block = m_rd16(a + FCB_BLOCK) as u32;
+    let crec = m_rd8(a + FCB_CREC) as u32;
+    m_wr32(a + FCB_RREC, block.wrapping_mul(128).wrapping_add(crec));
+    regs.set_al(0);
+}
+
 fn create_handle(regs: &mut Regs, exclusive: bool) {
     let s = unsafe { state() };
     let r = match resolve_path(unsafe { fat() }, s, regs.ds, regs.dx(), true) {
@@ -957,7 +1206,21 @@ pub fn dispatch(regs: &mut Regs) {
             unsafe { state().dta = far_ptr(regs.ds, regs.dx()) };
             ok(regs, 0);
         }
-        0x21 => ok(regs, 0), //-imprimir por fichero: sin soporte aun
+        0x0F => fcb_open(regs, false),
+        0x10 => fcb_close(regs),
+        0x11 => fcb_find(regs, true),
+        0x12 => fcb_find(regs, false),
+        0x13 => fcb_delete(regs),
+        0x14 => fcb_rw(regs, false, false),
+        0x15 => fcb_rw(regs, true, false),
+        0x16 => fcb_open(regs, true),
+        0x17 => fcb_rename(regs),
+        0x21 => fcb_rw(regs, false, true), // random read (reemplaza el stub de "imprimir")
+        0x22 => fcb_rw(regs, true, true),
+        0x23 => fcb_get_size(regs),
+        0x24 => fcb_set_random(regs),
+        0x27 => fcb_block(regs, false),
+        0x28 => fcb_block(regs, true),
         0x25 => {
             let int_num = regs.al() as usize;
             unsafe { state().vectors[int_num] = far_ptr(regs.ds, regs.dx()) as u64 };

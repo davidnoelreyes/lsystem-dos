@@ -1,5 +1,6 @@
 ; VERDOS.COM - imprime la version de DOS via INT 21h AH=30h (nasm)
 ; AL = version mayor, AH = version menor
+        cpu 8086
         BITS 16
         ORG 0x100
 start:

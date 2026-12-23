@@ -1,6 +1,7 @@
 ; MZDEMO.ASM - demo real MZ .EXE (nasm, sin ORG: imagen relativa al load segment)
 ; Convencion DOS para .EXE: al entrar DS=ES=PSP, asi que el programa fija DS=CS.
 ; Imprime una linea por INT 21h/09h y otra por INT 10h/0Eh (teletype BIOS).
+        cpu 8086
         BITS 16
 start:
         mov     ax, cs

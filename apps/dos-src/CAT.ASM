@@ -1,5 +1,6 @@
 ; CAT.COM - abre README.TXT, lo lee byte a byte y lo imprime (nasm)
 ; Ejercita INT 21h AH=3Dh/3Fh/3Eh/02h, CMP/JC/JNE/JMP y acceso a memoria.
+        cpu 8086
         BITS 16
         ORG 0x100
 start:

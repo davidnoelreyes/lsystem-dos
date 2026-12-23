@@ -1,4 +1,5 @@
 ; KEYECHO.COM - lee teclas con INT 16h y las ecoa con INT 10h hasta ESC
+        cpu 8086
         BITS 16
         ORG 0x100
 start:

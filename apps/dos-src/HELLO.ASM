@@ -1,5 +1,6 @@
 ; HELLO.COM - demo real 16-bit DOS (nasm)
 ; Imprime un saludo con INT 21h AH=09h y termina con AH=4Ch.
+        cpu 8086
         BITS 16
         ORG 0x100
 start:
