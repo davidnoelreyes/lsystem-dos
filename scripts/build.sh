@@ -108,6 +108,7 @@ mcopy -i build/fat.img build/fat_root/SYSTEM/CONFIG.BAK ::/SYSTEM/CONFIG.BAK
 mcopy -i build/fat.img build/fat_root/APPS/DEMO.TXT ::/APPS/DEMO.TXT
 mcopy -i build/fat.img build/fat_root/HELLO.COM ::/HELLO.COM
 mcopy -i build/fat.img build/fat_root/VERDOS.COM ::/VERDOS.COM
+mcopy -i build/fat.img build/fat_root/VERDOS.COM ::/APPS/VERDOS.COM
 mcopy -i build/fat.img build/fat_root/CAT.COM ::/CAT.COM
 mcopy -i build/fat.img build/fat_root/KEYECHO.COM ::/KEYECHO.COM
 mcopy -i build/fat.img build/fat_root/API.COM ::/API.COM

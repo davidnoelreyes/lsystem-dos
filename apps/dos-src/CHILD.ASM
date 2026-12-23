@@ -6,6 +6,6 @@ start:
         mov     dx, msg
         mov     ah, 0x09
         int     0x21
-        mov     ax, 0x4C00
+        mov     ax, 0x4C07
         int     0x21
 msg:    db      'HIJO: ejecutado por EXEC!', 13, 10, '$'

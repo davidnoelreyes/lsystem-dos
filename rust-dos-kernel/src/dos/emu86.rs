@@ -440,7 +440,7 @@ impl Cpu8086 {
                 let _ = writeln!(s, "[EXETR] INT {:02X} AX={:04X} BX={:04X} CX={:04X} DX={:04X} DS={:04X} ES={:04X} CS:IP={:04X}:{:04X}", num, self.ax, self.bx, self.cx, self.dx, self.ds, self.es, self.cs, self.ip);
             }
         }
-        if num == 0x20 { self.halted = true; return; }
+        if num == 0x20 { crate::dos::int21::set_exit_code(0); self.halted = true; return; }
         // INTs no gestionadas nativamente: despachar por la tabla de vectores
         // (permite handlers enlazados por el programa, p.ej. INT 0 por div/cero).
         if !matches!(num, 0x10|0x13|0x16|0x20|0x21|0x60) {
@@ -476,7 +476,7 @@ impl Cpu8086 {
             // dx ya esta en rdx
             // Para AH=4Ch terminar
             let ah = (self.ax >> 8) as u8;
-            if ah == 0x4C || ah == 0x00 { self.halted = true; return; }
+            if ah == 0x4C || ah == 0x00 { crate::dos::int21::set_exit_code(self.ax as u8); self.halted = true; return; }
             if ah == 0x4B && (self.ax & 0xFF) == 0 && session_active() {
                 self.exec_child(mem, self.ds, self.dx, self.es, self.bx);
                 return;

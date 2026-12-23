@@ -31,6 +31,7 @@ static mut THEME_ACCENT: u32 = 0xFF0078D4;
 static mut THEME_BG: u32 = 0xFFF3F4F8;
 static mut THEME_FG: u32 = 0xFF202020;
 static mut STORE_PROGRESS: u32 = 0;
+static mut SHELL_ENV: Option<crate::dos::freecom::env::Env> = None;
 static mut ICONS: [(i32,i32);9] = [(24,24),(24,96),(24,168),(24,240),(24,312),(24,384),(24,520),(120,520),(216,520)];
 static FILE_ICONS: [&str;3] = ["HELLO.COM","VERDOS.COM","MZDEMO.EXE"];
 static mut DRAG_ICON: Option<(usize,i32,i32)> = None;
@@ -112,19 +113,39 @@ fn run_dos_file(cmdline:&str, term:&mut TermState){
         return;
     }
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(PROG_BUF) };
-    match crate::dos::int21::read_file_cwd(nm.as_bytes(), buf) {
-        Ok(n) if n>0 => {
-            term.lines.clear();
-            term.lines.push(format!("C:\\> {}", nm));
-            if crate::dos::emu86::start_image(&buf[..n]) {
-                if !args.is_empty() { crate::dos::emu86::set_cmd_tail(args); }
-                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] {} ({} bytes) emu8086 (sesion) args='{}'\n", nm, n, args.trim()); }
-            } else {
-                term.lines.push(format!("{}: no se pudo cargar (formato no soportado)", nm));
+    // si no esta en el directorio actual, buscar en PATH
+    let mut loaded: Option<(usize, String)> = None;
+    match crate::dos::int21::read_file_path(nm.as_bytes(), buf) {
+        Ok(n) if n>0 => loaded = Some((n, nm.clone())),
+        _ => {}
+    }
+    if loaded.is_none() {
+        if unsafe { SHELL_ENV.is_none() } { unsafe { SHELL_ENV = Some(crate::dos::freecom::env::Env::new()); } }
+        let path = unsafe { SHELL_ENV.as_ref().unwrap().get("PATH").map(|p| String::from(p)) }.unwrap_or_default();
+        for part in path.split(';') {
+            let dir = part.trim_end_matches('\\');
+            if dir.is_empty() { continue; }
+            let mut full = String::from(dir);
+            full.push('\\'); full.push_str(&nm);
+            match crate::dos::int21::read_file_path(full.as_bytes(), buf) {
+                Ok(n) if n > 0 => { { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] encontrado via PATH: {} ({} bytes)\n", full, n); } loaded = Some((n, full)); break; }
+                Ok(n) => { { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] PATH {} vacio ({})\n", full, n); } }
+                Err(e) => { { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] PATH {} error {}\n", full, e); } }
             }
         }
-        Ok(_) => { term.lines.push(format!("{}: archivo vacio", nm)); }
-        Err(_) => { term.lines.push(format!("{}: no se pudo leer (no existe o excede 512KB de emu8086)", nm)); }
+    }
+    match loaded {
+        Some((n, used)) => {
+            term.lines.clear();
+            term.lines.push(format!("C:\\> {}", line));
+            if crate::dos::emu86::start_image(&buf[..n]) {
+                if !args.is_empty() { crate::dos::emu86::set_cmd_tail(args); }
+                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] {} ({} bytes) emu8086 (sesion) args='{}'\n", used, n, args.trim()); }
+            } else {
+                term.lines.push(format!("{}: no se pudo cargar (formato no soportado)", used));
+            }
+        }
+        None => { term.lines.push(format!("{}: no encontrado (ni en cwd ni en PATH)", nm)); }
     }
     if term.lines.len()>200 { let d=term.lines.len()-200; term.lines.drain(0..d); }
 }
@@ -153,9 +174,10 @@ fn run_cmd(line:&str, term:&mut TermState, fs:&mut FsState){
             if fu.ends_with(".COM") || fu.ends_with(".EXE") {
                 run_dos_file(line.trim(), term);
             } else {
-                let mut env = crate::dos::freecom::env::Env::new();
+                if unsafe { SHELL_ENV.is_none() } { unsafe { SHELL_ENV = Some(crate::dos::freecom::env::Env::new()); } }
+                let env = unsafe { SHELL_ENV.as_mut().unwrap() };
                 let mut io = crate::dos::freecom::cmds::Io::new();
-                let rc = crate::dos::freecom::shell::run_line(line, &mut env, &mut io);
+                let rc = crate::dos::freecom::shell::run_line(line, env, &mut io);
                 if !io.out.is_empty() { for l in io.out.lines().take(40) { term.lines.push(String::from(l)); } }
                 else { term.lines.push(format!("Comando/error rc={}", rc)); }
             }

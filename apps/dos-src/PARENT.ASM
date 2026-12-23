@@ -8,6 +8,13 @@ start:
         mov     ax, 0x4B00
         int     0x21
         jc      fail
+        ; leer codigo de salida del hijo (AH=4Dh)
+        mov     ah, 0x4D
+        int     0x21
+        mov     dl, al
+        add     dl, '0'
+        mov     ah, 0x02
+        int     0x21
         mov     dx, msg_ok
         mov     ah, 0x09
         int     0x21

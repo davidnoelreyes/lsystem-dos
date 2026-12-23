@@ -343,6 +343,18 @@ pub fn cwd_display(buf: &mut [u8]) -> usize {
 }
 
 /// Lee un fichero del directorio actual a buffer (para TYPE).
+/// Lee un fichero por ruta (absoluta o relativa, con subdirectorios).
+pub fn read_file_path(path: &[u8], out: &mut [u8]) -> Result<usize, u16> {
+    let s = unsafe { state() };
+    let mut sp = [0u8; 130];
+    let n = core::cmp::min(path.len(), 128);
+    sp[..n].copy_from_slice(&path[..n]);
+    sp[n] = 0;
+    let r = resolve_path(unsafe { fat() }, s, FLAT_PTR_FLAG | sp.as_ptr() as u64, 0, true)?;
+    let entry = unsafe { find_in_dir(fat(), r.parent, &r.component[..r.component_len]) }.ok_or(ERR_FILE)?;
+    with_fat(|f| f.read_file(&entry, 0, out))
+}
+
 pub fn read_file_cwd(name: &[u8], out: &mut [u8]) -> Result<usize, u16> {
     let dir = unsafe { state().cwd };
     let entry = find_in_dir(unsafe { fat() }, dir, name).ok_or(ERR_FILE)?;
@@ -1134,6 +1146,9 @@ fn find_next_entry(state: &mut DosState) -> DosResult<DirEntry> {
 pub fn disk_total_sectors() -> u32 { unsafe { fat().bpb().total_sectors } }
 
 /// Memoria DOS para DPMI (INT 31h/0100h): devuelve el segmento real.
+pub fn set_exit_code(c: u8) { unsafe { state().exit_code = c; } }
+pub fn get_exit_code() -> u8 { unsafe { state().exit_code } }
+
 pub fn dpmi_alloc_dos(paras: u16) -> Option<u16> {
     let s = unsafe { state() };
     s.mcb.alloc(paras, s.psp_seg)
@@ -1948,6 +1963,11 @@ pub fn dispatch(regs: &mut Regs) {
             } else {
                 fail(regs, ERR_MEMORY)
             }
+        }
+        0x4D => { // GET RETURN CODE
+            let code = unsafe { state().exit_code } as u16;
+            regs.set_ax(code); // AH=0 (terminacion normal), AL=codigo
+            regs.set_bx(0); regs.set_cx(0); regs.set_dx(0);
         }
         0x4E => {
             // FINDFIRST
