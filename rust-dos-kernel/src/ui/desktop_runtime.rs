@@ -99,9 +99,14 @@ fn open_fs_item(st:&mut FsState, term:&mut TermState, ed:&mut EditorState, idx:u
     }
 }
 
-fn run_dos_file(name:&str, term:&mut TermState){
+fn run_dos_file(cmdline:&str, term:&mut TermState){
     static mut PROG_BUF: [u8; 512*1024] = [0; 512*1024];
-    let nm = name.trim().to_ascii_uppercase();
+    let line = cmdline.trim();
+    let (name, args) = match line.find(|c: char| c == ' ' || c == '\t') {
+        Some(i) => (&line[..i], &line[i..]),
+        None => (line, ""),
+    };
+    let nm = name.to_ascii_uppercase();
     if crate::dos::emu86::session_active() {
         term.lines.push(String::from("Ya hay un programa DOS en ejecucion (usa su pantalla)."));
         return;
@@ -112,7 +117,8 @@ fn run_dos_file(name:&str, term:&mut TermState){
             term.lines.clear();
             term.lines.push(format!("C:\\> {}", nm));
             if crate::dos::emu86::start_image(&buf[..n]) {
-                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] {} ({} bytes) emu8086 (sesion)\n", nm, n); }
+                if !args.is_empty() { crate::dos::emu86::set_cmd_tail(args); }
+                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] {} ({} bytes) emu8086 (sesion) args='{}'\n", nm, n, args.trim()); }
             } else {
                 term.lines.push(format!("{}: no se pudo cargar (formato no soportado)", nm));
             }
@@ -145,7 +151,7 @@ fn run_cmd(line:&str, term:&mut TermState, fs:&mut FsState){
             let first = line.trim().split_whitespace().next().unwrap_or("");
             let fu = first.to_ascii_uppercase();
             if fu.ends_with(".COM") || fu.ends_with(".EXE") {
-                run_dos_file(first, term);
+                run_dos_file(line.trim(), term);
             } else {
                 let mut env = crate::dos::freecom::env::Env::new();
                 let mut io = crate::dos::freecom::cmds::Io::new();

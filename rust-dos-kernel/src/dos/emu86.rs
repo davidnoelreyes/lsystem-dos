@@ -1292,6 +1292,7 @@ fn prepare_exe(image: &[u8]) -> Option<Cpu8086> {
         cpu.sp = sp_init;
         cpu.ds = psp_seg;
         cpu.es = psp_seg;
+        LAST_PSP = psp;
         Some(cpu)
     }
 }
@@ -1329,6 +1330,21 @@ fn key_ascii(sc: u8) -> u8 {
 pub const SCRATCH_SEG: u16 = 0x0060;
 pub fn poke_linear(addr: usize, data: &[u8]) {
     unsafe { let mem = &mut *core::ptr::addr_of_mut!(EMU_MEM); for (i, b) in data.iter().enumerate() { mem[(addr + i) & 0xFFFFF] = *b; } }
+}
+
+static mut LAST_PSP: usize = 0;
+
+/// Escribe la cola de comando (argumentos) en el PSP del programa cargado.
+pub fn set_cmd_tail(args: &str) {
+    unsafe {
+        let psp = LAST_PSP;
+        let mem = &mut *core::ptr::addr_of_mut!(EMU_MEM);
+        let bytes = args.as_bytes();
+        let n = core::cmp::min(bytes.len(), 126);
+        mem[psp + 0x80] = n as u8;
+        for i in 0..n { mem[psp + 0x81 + i] = bytes[i]; }
+        mem[psp + 0x81 + n] = 0x0D;
+    }
 }
 
 /// Carga una imagen en memoria y deja la CPU lista (sin ejecutar).
@@ -1424,6 +1440,7 @@ fn prepare_com(image: &[u8]) -> Cpu8086 {
         bda_init(mem);
         let mut cpu = Cpu8086::new();
         cpu.cs=0; cpu.ds=0; cpu.es=0; cpu.ss=0; cpu.sp=0xFFFE;
+        LAST_PSP = 0;
         cpu
     }
 }
