@@ -125,19 +125,6 @@ if [ -f "/home/administrador/Descargas/links-2.30.exe" ]; then
     mmd -i build/fat.img ::/LINKS >/dev/null 2>&1 || true
     mcopy -o -i build/fat.img "/home/administrador/Descargas/links-2.30.exe" ::/LINKS/LINKS.EXE >/dev/null 2>&1 || true
     echo "  [+] LINKS.EXE incluido en C:\LINKS\LINKS.EXE"
-
-# Apps extra (webamp / hermes-browser) para verificacion en ISO/FAT
-if [ -f apps/webamp/WEBAMP.JS ]; then
-  mmd -i build/fat.img ::/APPS/WEBAMP 2>/dev/null || true
-  mcopy -o -i build/fat.img apps/webamp/WEBAMP.JS ::/APPS/WEBAMP/WEBAMP.JS
-  [ -f apps/webamp/WEBAMP.HTM ] && mcopy -o -i build/fat.img apps/webamp/WEBAMP.HTM ::/APPS/WEBAMP/WEBAMP.HTM
-  echo "  [+] Webamp incluido en C:\APPS\WEBAMP"
-fi
-if [ -f apps/hermes/HERMES.TGZ ]; then
-  mmd -i build/fat.img ::/APPS/HERMES 2>/dev/null || true
-  mcopy -o -i build/fat.img apps/hermes/HERMES.TGZ ::/APPS/HERMES/HERMES.TGZ
-  echo "  [+] Hermes Browser source incluido en C:\APPS\HERMES"
-fi
 fi
 if [ -f "/home/administrador/Descargas/links.crt" ]; then
     mmd -i build/fat.img ::/LINKS >/dev/null 2>&1 || true

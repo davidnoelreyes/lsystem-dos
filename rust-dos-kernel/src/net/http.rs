@@ -117,7 +117,8 @@ pub fn http_get(ip:[u8;4], port:u16, path:&str, out:&mut [u8]) -> Option<usize> 
     send(0x18, seq, ack, &req[..p]); seq = seq.wrapping_add(p as u32);
 
     let mut total=0usize;
-    for _ in 0..500u32 {
+    for _ in 0..8000u32 {
+        if total >= out.len() { break; }
         if let Some(n)=unsafe { super::pktdrv::poll_frame(&mut rx) } {
             if n>=54 && u16::from_be_bytes([rx[12],rx[13]])==0x0800 && rx[23]==6 {
                 let sport=u16::from_be_bytes([rx[34],rx[35]]); let dport=u16::from_be_bytes([rx[36],rx[37]]);

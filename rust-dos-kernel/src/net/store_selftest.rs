@@ -113,7 +113,9 @@ pub fn install_package(id: &str, name: &str, category: &str, url: &str) -> usize
         }
     }
     if zn == 0 { let _ = writeln!(s, "[WARN] Store GUI: sin red ni paquete local para {}", id); return 0; }
-    let catu = if category.is_empty() { alloc::string::String::from("Aplicaciones") } else { category.to_ascii_uppercase() };
+    let catfull = if category.is_empty() { alloc::string::String::from("Aplicaciones") } else { category.to_ascii_uppercase() };
+    // nombre de directorio 8.3 (el FS trunca a 8 caracteres)
+    let catu: alloc::string::String = catfull.chars().take(8).collect();
     // C:\APPS\<CATEGORIA>\<ID>
     let _ = crate::dos::int21::chdir_simple(b"\\");
     let _ = crate::dos::int21::mkdir_cwd(b"APPS");
@@ -148,7 +150,7 @@ pub fn install_package(id: &str, name: &str, category: &str, url: &str) -> usize
         } else {
             for k in 0..exe_len { target.push(exe[k] as char); }
         }
-        let content = alloc::format!("{}|{}|{}", name, target, catu);
+        let content = alloc::format!("{}|{}|{}", name, target, catfull);
         let _ = crate::dos::int21::write_text_cwd(lnk.as_bytes(), content.as_bytes());
         lnk.clear();
         let _ = writeln!(s, "[OK] Store GUI: acceso directo C:\\DESKTOP: {}", content);
