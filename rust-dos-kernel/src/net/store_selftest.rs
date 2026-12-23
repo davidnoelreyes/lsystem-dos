@@ -1,6 +1,10 @@
 //! Selftest App Store: descarga catalogo + paquete ZIP y lo instala en VFS.
 use core::fmt::Write;
 
+/// Store real en la LAN (IP del host que sirve store-server).
+pub const STORE_IP: [u8;4] = [192,168,100,173];
+pub const STORE_PORT: u16 = 8080;
+
 pub fn run() {
     let mut s = crate::arch::serial::SerialPort::com1();
     // Solo si hay alguna NIC activa (e1000, rtl8139 o virtio)
@@ -87,22 +91,28 @@ pub fn ensure_nic() {
 /// Descarga catalog.json del servidor del Store.
 pub fn fetch_catalog(out: &mut [u8]) -> Option<usize> {
     ensure_nic();
-    super::http::http_get([10,0,2,2], 8080, "/catalog.json", out).filter(|&n| n > 10)
+    super::http::http_get(STORE_IP, STORE_PORT, "/catalog.json", out).filter(|&n| n > 10)
 }
 
 /// Descarga e instala un paquete `id` por URL en C:\APPS\<ID> y crea el
 /// acceso directo C:\DESKTOP\<ID>.LNK (NAME|TARGET). Devuelve archivos extraidos.
 pub fn install_package(id: &str, name: &str, category: &str, url: &str) -> usize {
     let mut s = crate::arch::serial::SerialPort::com1();
-    ensure_nic();
-    static mut ZBUF: [u8; 64*1024] = [0; 64*1024];
-    let zip = unsafe { &mut *core::ptr::addr_of_mut!(ZBUF) };
-    let zn = match super::http::http_get([10,0,2,2], 8080, url, zip) {
-        Some(n) if n > 30 => n,
-        _ => { let _ = writeln!(s, "[WARN] Store GUI: no se pudo descargar {}", url); return 0; }
-    };
-    let _ = writeln!(s, "[OK] Store GUI: paquete descargado ({} bytes) {}", zn, url);
     let idu = id.to_ascii_uppercase();
+    static mut ZBUF: [u8; 2*1024*1024] = [0; 2*1024*1024];
+    let zip = unsafe { &mut *core::ptr::addr_of_mut!(ZBUF) };
+    let mut zn = match super::http::http_get(STORE_IP, STORE_PORT, url, zip) {
+        Some(n) if n > 30 => { let _ = writeln!(s, "[OK] Store GUI: paquete descargado ({} bytes) {}", n, url); n }
+        _ => 0,
+    };
+    if zn == 0 {
+        // Store local en la imagen FAT: C:\STORE\<ID>.ZIP
+        let lp = alloc::format!("C:\\STORE\\{}.ZIP", idu);
+        if let Ok(n) = crate::dos::int21::read_file_path(lp.as_bytes(), zip) {
+            if n > 30 { zn = n; let _ = writeln!(s, "[OK] Store GUI: paquete local {} ({} bytes)", lp, n); }
+        }
+    }
+    if zn == 0 { let _ = writeln!(s, "[WARN] Store GUI: sin red ni paquete local para {}", id); return 0; }
     let catu = if category.is_empty() { alloc::string::String::from("Aplicaciones") } else { category.to_ascii_uppercase() };
     // C:\APPS\<CATEGORIA>\<ID>
     let _ = crate::dos::int21::chdir_simple(b"\\");
@@ -131,14 +141,20 @@ pub fn install_package(id: &str, name: &str, category: &str, url: &str) -> usize
         let mut lnk = alloc::format!("{}.LNK", idu);
         let mut target = alloc::format!("C:\\APPS\\{}\\", catu);
         target.push_str(&idu); target.push('\\');
-        for k in 0..exe_len { target.push(exe[k] as char); }
+        if exe_len > 4 && &exe[..4] == b"GUI:" {
+            // destino especial: lanzar app nativa de la GUI
+            target.clear();
+            for k in 0..exe_len { target.push(exe[k] as char); }
+        } else {
+            for k in 0..exe_len { target.push(exe[k] as char); }
+        }
         let content = alloc::format!("{}|{}|{}", name, target, catu);
         let _ = crate::dos::int21::write_text_cwd(lnk.as_bytes(), content.as_bytes());
         lnk.clear();
         let _ = writeln!(s, "[OK] Store GUI: acceso directo C:\\DESKTOP: {}", content);
     }
     let _ = crate::dos::int21::chdir_simple(b"\\");
-    let _ = writeln!(s, "[OK] Store GUI: {} archivos instalados en C:\\APPS\\{}", files, idu);
+    let _ = writeln!(s, "[OK] Store GUI: {} archivos instalados en C:\\APPS\\{}\\{}", files, catu, idu);
     files
 }
 
@@ -148,7 +164,7 @@ pub fn install_from_network() -> usize {
     let mut s = crate::arch::serial::SerialPort::com1();
     ensure_nic();
     let mut cat = [0u8; 8192];
-    let cn = match super::http::http_get([10,0,2,2], 8080, "/catalog.json", &mut cat) {
+    let cn = match super::http::http_get(STORE_IP, STORE_PORT, "/catalog.json", &mut cat) {
         Some(n) if n > 10 => n,
         _ => { let _ = writeln!(s, "[WARN] Store GUI: sin red (catalog.json)"); return 0; }
     };
@@ -163,7 +179,7 @@ pub fn install_from_network() -> usize {
     if ul == 0 { let d = b"/packages/links2-2.30.zip"; url[..d.len()].copy_from_slice(d); ul = d.len(); }
     let us = core::str::from_utf8(&url[..ul]).unwrap_or("/packages/links2-2.30.zip");
     let mut zip = [0u8; 16384];
-    let zn = match super::http::http_get([10,0,2,2], 8080, us, &mut zip) {
+    let zn = match super::http::http_get(STORE_IP, STORE_PORT, us, &mut zip) {
         Some(n) if n > 30 => n,
         _ => { let _ = writeln!(s, "[WARN] Store GUI: sin red (paquete)"); return 0; }
     };

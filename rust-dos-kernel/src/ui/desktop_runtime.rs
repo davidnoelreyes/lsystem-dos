@@ -27,6 +27,7 @@ static mut WINS: [Win; 6] = [
 static mut Z: [usize; 6] = [1,2,3,4,5,0]; // back->front (Terminal al frente)
 static mut START_OPEN: bool = false;
 static mut DRAG: Option<(usize,i32,i32)> = None;
+static mut RESIZE: Option<usize> = None;
 static mut THEME_ACCENT: u32 = 0xFF0078D4;
 static mut THEME_BG: u32 = 0xFFF3F4F8;
 static mut THEME_FG: u32 = 0xFF202020;
@@ -36,6 +37,27 @@ static mut SHELL_ENV: Option<crate::dos::freecom::env::Env> = None;
 struct StoreItem { id: String, name: String, version: String, url: String, category: String }
 static mut STORE_ITEMS: Option<Vec<StoreItem>> = None;
 static mut STORE_SEL: usize = 0;
+static mut STORE_FILTER: usize = 0; // 0 = Todo, 1..5 = START_CATS[i-1]
+static mut STORE_TOP: usize = 0;
+const STORE_ROWS: usize = 8;
+const STORE_CHIPS: [&str; 6] = ["Todo", "Juegos", "Aplicaciones", "Herramientas", "Internet", "Multimedia"];
+
+fn store_chip_rect(i: usize, c: TRect) -> (i32, i32, i32, i32) {
+    let mut x = c.x + 8;
+    for k in 0..i { x += (STORE_CHIPS[k].len() as i32) * 8 + 16 + 6; }
+    (x, c.y + 32, (STORE_CHIPS[i].len() as i32) * 8 + 16, 20)
+}
+
+/// Indices del catalogo que pasan el filtro de categoria.
+fn store_filtered() -> Vec<usize> {
+    let flt = unsafe { STORE_FILTER };
+    match unsafe { STORE_ITEMS.as_ref() } {
+        Some(v) => v.iter().enumerate()
+            .filter(|(_, it)| flt == 0 || it.category.as_str() == START_CATS[flt - 1])
+            .map(|(i, _)| i).collect(),
+        None => Vec::new(),
+    }
+}
 static mut STORE_MSG: Option<String> = None;
 
 fn store_field(chunk: &str, key: &str) -> String {
@@ -49,30 +71,38 @@ fn store_field(chunk: &str, key: &str) -> String {
 }
 
 /// Carga el catalogo real del servidor del Store (una vez).
+fn store_parse(body: &str, origen: &str) {
+    let mut sp=SerialPort::com1(); let _=write!(sp, "[STORE] catalogo {} ({} bytes)\n", origen, body.len());
+    let mut items: Vec<StoreItem> = Vec::new();
+    for chunk in body.split("\"id\": \"").skip(1) {
+        let id = String::from(chunk.split('"').next().unwrap_or(""));
+        let name = store_field(chunk, "\"name\": \"");
+        let version = store_field(chunk, "\"version\": \"");
+        let url = store_field(chunk, "\"download_url\": \"");
+        let category = store_field(chunk, "\"category\": \"");
+        items.push(StoreItem { id, name, version, url, category });
+    }
+    unsafe { STORE_MSG = Some(format!("Catalogo {}: {} paquetes", origen, items.len())); STORE_ITEMS = Some(items); }
+}
+
 fn store_load() {
     if unsafe { STORE_ITEMS.is_some() } { return; }
     let mut buf = [0u8; 8192];
     match crate::net::store_selftest::fetch_catalog(&mut buf) {
-        Some(n) => {
-            let body = core::str::from_utf8(&buf[..n]).unwrap_or("");
-            let mut items: Vec<StoreItem> = Vec::new();
-            for chunk in body.split("\"id\": \"").skip(1) {
-                let id = String::from(chunk.split('"').next().unwrap_or(""));
-                let name = store_field(chunk, "\"name\": \"");
-                let version = store_field(chunk, "\"version\": \"");
-                let url = store_field(chunk, "\"download_url\": \"");
-                let category = store_field(chunk, "\"category\": \"");
-                items.push(StoreItem { id, name, version, url, category });
+        Some(n) => store_parse(core::str::from_utf8(&buf[..n]).unwrap_or(""), "del servidor"),
+        None => {
+            // Store local en la propia imagen FAT
+            match crate::dos::int21::read_file_path(b"C:\\STORE\\CATALOG.JS", &mut buf) {
+                Ok(n) if n > 10 => store_parse(core::str::from_utf8(&buf[..n]).unwrap_or(""), "local"),
+                _ => { unsafe { STORE_MSG = Some(String::from("Sin red ni catalogo local")); } }
             }
-            unsafe { STORE_MSG = Some(format!("Catalogo del servidor: {} paquetes", items.len())); STORE_ITEMS = Some(items); }
         }
-        None => { unsafe { STORE_MSG = Some(String::from("Sin red: catalogo no disponible")); } }
     }
 }
 static mut ICONS: [(i32,i32);6] = [(24,24),(24,96),(24,168),(24,240),(24,312),(24,384)];
 struct Shortcut { name: String, target: String, category: String }
 static mut SHORTCUTS: Option<Vec<Shortcut>> = None;
-static SHORTCUT_POS: [(i32,i32);4] = [(120,520),(216,520),(120,600),(216,600)];
+static SHORTCUT_POS: [(i32,i32);8] = [(120,520),(216,520),(312,520),(408,520),(120,600),(216,600),(312,600),(408,600)];
 static mut DRAG_ICON: Option<(usize,i32,i32)> = None;
 static mut LAST_DESK_CLICK: Option<(i32,i32,u32)> = None;
 static mut CUR_X: i32 = 512; static mut CUR_Y: i32 = 384;
@@ -195,14 +225,16 @@ fn app_color(name:&str)->u32{
     pal[(h as usize)%pal.len()]
 }
 
-unsafe fn draw_app_icon(buf:&mut OzoneBuffer, x:i32, y:i32, label:&str){
+unsafe fn draw_app_icon_sz(buf:&mut OzoneBuffer, x:i32, y:i32, label:&str, size:i32){
     let col=app_color(label);
-    grfx2::rectfill(buf, x, y, 34, 34, col);
-    grfx2::rect(buf, x, y, 34, 34, rgb(0xFF,0xFF,0xFF));
+    grfx2::rectfill(buf, x, y, size, size, col);
+    grfx2::rect(buf, x, y, size, size, rgb(0xFF,0xFF,0xFF));
     let ch=label.as_bytes().first().copied().unwrap_or(b'?').to_ascii_uppercase();
     let base=(ch as usize)*16;
-    for ry in 0..16usize { let row=crate::font::FONT_DATA[base+ry]; for rx in 0..8 { if (row>>(7-rx))&1==1 { grfx2::put_pixel(buf, x+13+rx as i32, y+9+ry as i32, rgb(0xFF,0xFF,0xFF)); } } }
+    let ox = x + (size-8)/2; let oy = y + (size-16)/2;
+    for ry in 0..16usize { let row=crate::font::FONT_DATA[base+ry]; for rx in 0..8 { if (row>>(7-rx))&1==1 { grfx2::put_pixel(buf, ox+rx as i32, oy+ry as i32, rgb(0xFF,0xFF,0xFF)); } } }
 }
+unsafe fn draw_app_icon(buf:&mut OzoneBuffer, x:i32, y:i32, label:&str){ draw_app_icon_sz(buf, x, y, label, 34); }
 
 /// Carga los accesos directos de C:\DESKTOP\*.LNK (formato NAME|TARGET).
 fn shortcuts_load(){
@@ -297,6 +329,16 @@ fn rm_tree(path: &str) -> bool {
     let mut last = [0u8; 13]; let mut ll = 0usize;
     for part in path.as_bytes().split(|&c| c == b'\\' || c == b'/') { if !part.is_empty() { ll = part.len().min(12); last[..ll].copy_from_slice(&part[..ll]); } }
     crate::dos::int21::rmdir_cwd(&last[..ll]).is_ok()
+}
+
+/// Lanza un destino de acceso directo: programa DOS o app nativa ("GUI:HERMES").
+fn launch_target(t:&str, term:&mut TermState, fs:&mut FsState){
+    let up=t.to_ascii_uppercase();
+    if let Some(app)=up.strip_prefix("GUI:") {
+        let idx=match app { "TERMINAL"=>Some(0), "EXPLORER"=>Some(1), "STORE"=>Some(2), "CONFIG"=>Some(3), "HERMES"=>Some(4), "WEBAMP"=>Some(5), _=>None };
+        if let Some(i)=idx { unsafe { WINS[i].visible=true; bring_front(i); } if i==1 { ls_into(fs); } if i==2 { store_load(); } return; }
+    }
+    run_dos_file(t, term);
 }
 
 fn cwd_str() -> String {
@@ -421,9 +463,10 @@ fn hermes_go(st:&mut HermesState, action:&str){
     }
     if action=="Back" { if let Some(prev)=st.history.pop(){ st.url=prev; st.status=String::from("Atras"); } return; }
     // Go: open local file from url
-    let name = st.url.trim().trim_start_matches('/').trim_start_matches("C:/").trim_start_matches("c:/");
+    let name = st.url.trim();
+    let name = if name.len()>=2 && name.as_bytes()[1]==b':' { name } else { name.trim_start_matches('/') };
     let mut buf=[0u8;1024];
-    match crate::dos::int21::read_file_cwd(name.as_bytes(), &mut buf) {
+    match crate::dos::int21::read_file_path(name.as_bytes(), &mut buf) {
         Ok(n) => { let mut out:Vec<String>=Vec::new(); out.push(format!("Archivo: {}", name)); let mut line=String::new();
             for &b in buf[..n].iter().take(1024) { if b==b'\n' { out.push(line.clone()); line.clear(); } else if b!=b'\r' && line.len()<72 { line.push(b as char); } }
             if !line.is_empty(){ out.push(line); } st.content=out; st.status=String::from("Cargado desde FAT32"); st.history.push(String::from(name)); }
@@ -448,7 +491,7 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
     let names = ["Term","Files","Store","Config","Hermes","Webamp"];
     for i in 0..6 { let (ix,iy)=unsafe{ICONS[i]}; ozd::draw_icon(buf, ix, iy, false); draw_text_ascii(buf, ix-4, iy+42, names[i], rgb(0xFF,0xFF,0xFF)); }
     if let Some(v)=unsafe{SHORTCUTS.as_ref()} {
-        for (k,sc) in v.iter().enumerate().take(4) {
+        for (k,sc) in v.iter().enumerate().take(8) {
             let (ix,iy)=SHORTCUT_POS[k];
             unsafe { draw_app_icon(buf, ix, iy, &sc.name); }
             draw_text_ascii(buf, ix-4, iy+42, &sc.name, rgb(0xFF,0xFF,0xFF));
@@ -459,6 +502,11 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
     let mut active: [&str;6] = ["";6]; let mut an=0usize;
     for idx in 0..6 { let w=WINS[Z[idx]]; if w.visible { active[an]=labels[w.app as usize]; an+=1; } }
     ozd::draw_taskbar(buf, &theme, buf.width, buf.height, START_OPEN, &active[..an]);
+    { // reloj en la barra de tareas
+        let r = crate::drivers::rtc::read();
+        let hh = ((r.hour as i32 + unsafe { TZ_OFF }) % 24 + 24) % 24;
+        draw_text_ascii(buf, buf.width-64, buf.height-30, &format!("{:02}:{:02}", hh, r.minute), rgb(0xFF,0xFF,0xFF));
+    }
 
     for zi in 0..6 {
         let i = Z[zi];
@@ -466,6 +514,11 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
         if !w.visible { continue; }
         let focused = i==top_win();
         ozw::draw_window_frame(buf, &w.g, title(w.app), focused);
+        unsafe { draw_app_icon_sz(buf, w.g.x+8, w.g.y+7, title(w.app), 16); }
+        draw_text_ascii(buf, w.g.x+30, w.g.y+7, title(w.app), rgb(0xFF,0xFF,0xFF));
+        { let cb=w.g.close_rect(); draw_text_ascii(buf, cb.x+7, cb.y+2, "X", rgb(0xFF,0xFF,0xFF));
+          let mb=w.g.max_rect(); draw_text_ascii(buf, mb.x+7, mb.y+2, "[]", rgb(0x30,0x30,0x30));
+          let nb=w.g.min_rect(); draw_text_ascii(buf, nb.x+7, nb.y+6, "_", rgb(0x30,0x30,0x30)); }
         let c = w.g.client_rect();
         match w.app {
             App::Term => {
@@ -508,29 +561,57 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
                 draw_text_ascii(buf, c.x+8, c.y+c.h-20, &fs.status, rgb(0x40,0x40,0x40));
             }
             App::Store => {
-                let (bg,fg,accent,p) = unsafe { (THEME_BG, THEME_FG, THEME_ACCENT, STORE_PROGRESS) };
-                grfx2::rectfill(buf, c.x,c.y,c.w,c.h, bg);
-                draw_text_ascii(buf, c.x+10, c.y+10, "L-SYSTEM Store", accent);
-                match unsafe { STORE_ITEMS.as_ref() } {
-                    Some(v) => {
-                        let sel = unsafe { STORE_SEL };
-                        for (i, it) in v.iter().enumerate().take(6) {
-                            let ry = c.y + 36 + (i as i32) * 48;
-                            if i == sel { grfx2::rectfill(buf, c.x+6, ry-2, c.w-12, 46, rgb(0xC8,0xDC,0xF8)); }
-                            ozd::draw_icon(buf, c.x+10, ry, false);
-                            draw_text_ascii(buf, c.x+66, ry+4, &it.name, fg);
-                            draw_text_ascii(buf, c.x+66, ry+22, &format!("v{}  [{}]", it.version, it.id), rgb(0x60,0x60,0x60));
-                        }
-                    }
-                    None => { draw_text_ascii(buf, c.x+10, c.y+40, "Cargando catalogo del servidor...", fg); }
+                let (bg, fg, accent, p) = unsafe { (THEME_BG, THEME_FG, THEME_ACCENT, STORE_PROGRESS) };
+                grfx2::rectfill(buf, c.x, c.y, c.w, c.h, bg);
+                // cabecera
+                grfx2::rectfill(buf, c.x, c.y, c.w, 28, accent);
+                draw_text_ascii(buf, c.x + 10, c.y + 6, "L-SYSTEM Store", rgb(0xFF,0xFF,0xFF));
+                let nitems = unsafe { STORE_ITEMS.as_ref().map(|v| v.len()).unwrap_or(0) };
+                draw_text_ascii(buf, c.x + c.w - 170, c.y + 6, &format!("Catalogo: {} apps", nitems), rgb(0xFF,0xFF,0xFF));
+                // chips de categoria
+                for i in 0..6usize {
+                    let (cx, cy, cw, chh) = store_chip_rect(i, c);
+                    let sel = unsafe { STORE_FILTER } == i;
+                    grfx2::rectfill(buf, cx, cy, cw, chh, if sel { accent } else { rgb(0xDD,0xE3,0xEC) });
+                    draw_text_ascii(buf, cx + 8, cy + 3, STORE_CHIPS[i], if sel { rgb(0xFF,0xFF,0xFF) } else { rgb(0x30,0x30,0x30) });
                 }
-                grfx2::rectfill(buf, c.x+12, c.y+c.h-52, 148, 24, accent);
-                draw_text_ascii(buf, c.x+20, c.y+c.h-47, "Instalar", rgb(0xFF,0xFF,0xFF));
-                grfx2::rectfill(buf, c.x+170, c.y+c.h-48, 240, 16, rgb(0xD8,0xD8,0xD8));
-                grfx2::rectfill(buf, c.x+170, c.y+c.h-48, ((240*p.min(100))/100) as i32, 16, accent);
-                draw_text_ascii(buf, c.x+420, c.y+c.h-48, &format!("{}%", p.min(100)), fg);
+                // lista
+                let filtered = store_filtered();
+                let sel = unsafe { STORE_SEL };
+                if filtered.is_empty() {
+                    draw_text_ascii(buf, c.x + 12, c.y + 66, "Sin apps en esta categoria", rgb(0x80,0x80,0x80));
+                }
+                let top = unsafe { STORE_TOP };
+                for row in 0..STORE_ROWS {
+                    let idx = top + row;
+                    if idx >= filtered.len() { break; }
+                    let ii = filtered[idx];
+                    let it = unsafe { STORE_ITEMS.as_ref().unwrap().get(ii).unwrap() };
+                    let ry = c.y + 58 + (row as i32) * 30;
+                    if idx == sel {
+                        grfx2::rectfill(buf, c.x + 6, ry, c.w - 12, 28, rgb(0xDC,0xE8,0xF8));
+                        grfx2::rect(buf, c.x + 6, ry, c.w - 12, 28, accent);
+                    }
+                    unsafe { draw_app_icon_sz(buf, c.x + 10, ry + 2, &it.name, 24); }
+                    draw_text_ascii(buf, c.x + 42, ry + 6, &it.name, fg);
+                    draw_text_ascii(buf, c.x + 250, ry + 6, &format!("v{}  [{}]  {}", it.version, it.id, it.category), rgb(0x60,0x60,0x60));
+                }
+                // scroll
+                grfx2::rectfill(buf, c.x + c.w - 26, c.y + 58, 18, 14, rgb(0xD0,0xD6,0xDE));
+                draw_text_ascii(buf, c.x + c.w - 22, c.y + 56, "^", fg);
+                grfx2::rectfill(buf, c.x + c.w - 26, c.y + 58 + (STORE_ROWS as i32)*30 - 14, 18, 14, rgb(0xD0,0xD6,0xDE));
+                draw_text_ascii(buf, c.x + c.w - 22, c.y + 56 + (STORE_ROWS as i32)*30 - 16, "v", fg);
+                // detalle del seleccionado
+                let selinfo = filtered.get(sel).and_then(|&ii| unsafe { STORE_ITEMS.as_ref() }.and_then(|v| v.get(ii)).map(|it| format!("Seleccionado: {} v{} ({})", it.name, it.version, it.category)));
+                if let Some(t) = selinfo { draw_text_ascii(buf, c.x + 12, c.y + c.h - 82, &t, fg); }
+                // boton instalar + progreso
+                grfx2::rectfill(buf, c.x + 12, c.y + c.h - 56, 148, 24, accent);
+                draw_text_ascii(buf, c.x + 20, c.y + c.h - 51, "Instalar", rgb(0xFF,0xFF,0xFF));
+                grfx2::rectfill(buf, c.x + 170, c.y + c.h - 52, 300, 16, rgb(0xD8,0xD8,0xD8));
+                grfx2::rectfill(buf, c.x + 170, c.y + c.h - 52, ((300 * p.min(100)) / 100) as i32, 16, accent);
+                draw_text_ascii(buf, c.x + 484, c.y + c.h - 52, &format!("{}%", p.min(100)), fg);
                 let msg = unsafe { STORE_MSG.as_deref() }.unwrap_or("");
-                draw_text_ascii(buf, c.x+12, c.y+c.h-24, &format!("{} {}", fs.status, msg), fg);
+                draw_text_ascii(buf, c.x + 12, c.y + c.h - 24, &format!("{} {}", fs.status, msg), fg);
             }
             App::Config => {
                 let (bg,fg,accent) = unsafe { (THEME_BG, THEME_FG, THEME_ACCENT) };
@@ -591,7 +672,14 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
         let mut y = my + 10;
         for (t, idx) in rows {
             match t {
-                0 => { draw_text_ascii(buf, 14, y, START_CATS[idx], rgb(0x00,0x60,0xA8)); }
+                0 => {
+                    let n = unsafe { SHORTCUTS.as_ref().map(|x| x.len()).unwrap_or(0) };
+                    let mut cnt = 0usize;
+                    for k in 0..n { if unsafe { SHORTCUTS.as_ref().unwrap()[k].category.as_str() } == START_CATS[idx] { cnt += 1; } }
+                    let exp = unsafe { START_EXP[idx] };
+                    let label = format!("{} {} ({})", if exp { "v" } else { ">" }, START_CATS[idx], cnt);
+                    draw_text_ascii(buf, 14, y, &label, rgb(0x00,0x60,0xA8));
+                }
                 1 => { let n = unsafe { SHORTCUTS.as_ref().unwrap()[idx].name.clone() }; draw_text_ascii(buf, 24, y, &n, rgb(0x20,0x20,0x20)); }
                 2 => { draw_text_ascii(buf, 14, y, "Configuracion", rgb(0x20,0x20,0x20)); }
                 3 => { draw_text_ascii(buf, 14, y, "Apagar", rgb(0xA0,0x20,0x20)); }
@@ -659,13 +747,20 @@ const START_CATS: [&str; 5] = ["Juegos", "Aplicaciones", "Herramientas", "Intern
 
 /// Filas del menu de inicio: (tipo, indice).
 /// 0=cabecera de categoria, 1=acceso directo, 2=Configuracion, 3=Apagar, 4=Terminal, 5=Explorer
+static mut START_EXP: [bool; 5] = [false; 5];
+
 fn start_rows() -> Vec<(u8, usize)> {
     let mut v: Vec<(u8, usize)> = Vec::new();
     let n = unsafe { SHORTCUTS.as_ref().map(|x| x.len()).unwrap_or(0) };
     for (ci, cat) in START_CATS.iter().enumerate() {
+        let mut cnt = 0usize;
+        for k in 0..n { if unsafe { SHORTCUTS.as_ref().unwrap()[k].category.as_str() } == *cat { cnt += 1; } }
         v.push((0, ci));
-        for k in 0..n {
-            if unsafe { SHORTCUTS.as_ref().unwrap()[k].category.as_str() } == *cat { v.push((1, k)); }
+        let _ = cnt;
+        if unsafe { START_EXP[ci] } {
+            for k in 0..n {
+                if unsafe { SHORTCUTS.as_ref().unwrap()[k].category.as_str() } == *cat { v.push((1, k)); }
+            }
         }
     }
     v.push((4, 0)); // Terminal
@@ -770,11 +865,12 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                 if hit_start(mx,my,w,h) { unsafe{ START_OPEN=!START_OPEN; } need_redraw=true; }
                 else if unsafe{START_OPEN} {
                     if let Some((t, idx))=start_action_at(mx,my,h) {
-                        unsafe{ START_OPEN=false; }
+                        if t != 0 { unsafe{ START_OPEN=false; } }
                         match t {
+                            0 => { unsafe { START_EXP[idx] = !START_EXP[idx]; } }
                             1 => {
                                 let target = unsafe { SHORTCUTS.as_ref().and_then(|v| v.get(idx)).map(|s| s.target.clone()) };
-                                if let Some(tg) = target { unsafe{ WINS[0].visible=true; bring_front(0); } run_dos_file(&tg, &mut term); }
+                                if let Some(tg) = target { launch_target(&tg, &mut term, &mut fs); }
                             }
                             2 => unsafe{ WINS[3].visible=true; bring_front(3); },
                             3 => { let mut sp=SerialPort::com1(); let _=core::fmt::Write::write_str(&mut sp, "[ACPI] Shutdown solicitado desde menu L-SYSTEM\n"); crate::drivers::acpi::shutdown(); }
@@ -793,7 +889,7 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                         for ii in 0..6usize { let (ix,iy)=unsafe{ICONS[ii]}; if mx>=ix && mx<=ix+48 && my>=iy && my<=iy+56 { icon_hit=Some(ii); break; } }
                         if icon_hit.is_none() {
                             let nsc = unsafe { SHORTCUTS.as_ref().map(|v| v.len()).unwrap_or(0) };
-                            for k in 0..nsc.min(4) { let (ix,iy)=SHORTCUT_POS[k]; if mx>=ix && mx<=ix+48 && my>=iy && my<=iy+56 { icon_hit=Some(100+k); break; } }
+                            for k in 0..nsc.min(8) { let (ix,iy)=SHORTCUT_POS[k]; if mx>=ix && mx<=ix+48 && my>=iy && my<=iy+56 { icon_hit=Some(100+k); break; } }
                         }
                         if let Some(ii)=icon_hit {
                             let now = pit::ticks() as u32;
@@ -805,7 +901,7 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                                 else {
                                     let target = unsafe { SHORTCUTS.as_ref().and_then(|v| v.get(ii-100)).map(|s| s.target.clone()) };
                                     { let mut sp=SerialPort::com1(); let _=write!(sp, "[DESK] dbl shortcut ii={} target={:?}\n", ii, target); }
-                                    if let Some(t) = target { unsafe{ WINS[0].visible=true; bring_front(0); } run_dos_file(&t, &mut term); }
+                                    if let Some(t) = target { launch_target(&t, &mut term, &mut fs); }
                                 }
                                 unsafe{ DRAG_ICON=None; }
                                 need_redraw = true;
@@ -832,6 +928,7 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                             else if mx>=mr.x&&mx<mr.x+mr.w&&my>=mr.y&&my<mr.y+mr.h {
                                 if g.w < w-20 { WINS[i].g.x=10; WINS[i].g.y=10; WINS[i].g.w=w-20; WINS[i].g.h=h-60; } else { WINS[i].g.x=80+(i as i32)*20; WINS[i].g.y=60+(i as i32)*20; WINS[i].g.w=720; WINS[i].g.h=420; }
                             } else if mx>=nr.x&&mx<nr.x+nr.w&&my>=nr.y&&my<nr.y+nr.h { WINS[i].visible=false; }
+                            else if mx>=g.x+g.w-14 && mx<g.x+g.w && my>=g.y+g.h-14 && my<g.y+g.h { RESIZE=Some(i); }
                             else if my>=g.y && my<g.y+28 { DRAG=Some((i, mx-g.x, my-g.y)); }
                             else if WINS[i].app==App::Explorer {
                                 let c=g.client_rect();
@@ -901,15 +998,30 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                                 for (bi,lab) in labels.iter().enumerate(){ let bx=c.x+10+(bi as i32)*72; if mx>=bx && mx<=bx+64 && my>=c.y+80 && my<=c.y+106 { webamp_action(&mut webamp, lab); break; } }
                             } else if WINS[i].app==App::Store {
                                 let c=g.client_rect();
-                                // seleccion de fila del catalogo
-                                if mx>=c.x+6 && mx<=c.x+c.w-6 && my>=c.y+36 && my<=c.y+36+6*48 {
-                                    let idx=((my-(c.y+36))/48) as usize;
-                                    if unsafe { STORE_ITEMS.as_ref().map(|v| idx < v.len()).unwrap_or(false) } { unsafe { STORE_SEL = idx; } }
+                                // chips de categoria
+                                for ci in 0..6usize {
+                                    let (cx, cy, cw, chh) = store_chip_rect(ci, c);
+                                    if mx>=cx && mx<=cx+cw && my>=cy && my<=cy+chh {
+                                        unsafe { STORE_FILTER = ci; STORE_SEL = 0; STORE_TOP = 0; }
+                                    }
+                                }
+                                // seleccion de fila
+                                let nf = store_filtered().len();
+                                if mx>=c.x+6 && mx<=c.x+c.w-6 && my>=c.y+58 && my<=c.y+58+(STORE_ROWS as i32)*30 {
+                                    let row=((my-(c.y+58))/30) as usize;
+                                    let idx = unsafe { STORE_TOP } + row;
+                                    if idx < nf { unsafe { STORE_SEL = idx; } }
+                                }
+                                // scroll
+                                if mx>=c.x+c.w-26 && mx<=c.x+c.w-8 {
+                                    if my>=c.y+58 && my<=c.y+72 { unsafe { if STORE_TOP>0 { STORE_TOP-=1; } } }
+                                    if my>=c.y+58+(STORE_ROWS as i32)*30-14 && my<=c.y+58+(STORE_ROWS as i32)*30 { unsafe { if STORE_TOP+STORE_ROWS<nf { STORE_TOP+=1; } } }
                                 }
                                 // boton Instalar (paquete seleccionado)
-                                if mx>=c.x+12 && mx<=c.x+160 && my>=c.y+c.h-52 && my<=c.y+c.h-28 {
-                                    let sel = unsafe { STORE_ITEMS.as_ref().and_then(|v| v.get(STORE_SEL)).map(|it| (it.id.clone(), it.name.clone(), it.category.clone(), it.url.clone())) };
-                                    match sel {
+                                if mx>=c.x+12 && mx<=c.x+160 && my>=c.y+c.h-56 && my<=c.y+c.h-32 {
+                                    let item = store_filtered().get(unsafe { STORE_SEL }).and_then(|&ii| unsafe { STORE_ITEMS.as_ref() }.and_then(|v| v.get(ii)))
+                                        .map(|it| (it.id.clone(), it.name.clone(), it.category.clone(), it.url.clone()));
+                                    match item {
                                         Some((id, name, category, url)) if !url.is_empty() => {
                                             fs.status = String::from("Instalando paquete...");
                                             unsafe { STORE_PROGRESS = 10; }
@@ -918,13 +1030,13 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                                                 unsafe { STORE_PROGRESS = 100; }
                                                 fs.status = format!("Instalado {} ({} archivos)", id, nfiles);
                                                 shortcuts_load();
-                                                let mut sp=SerialPort::com1(); let _=write!(sp, "[OK] Store GUI: paquete instalado desde red\n");
+                                                let mut sp=SerialPort::com1(); let _=write!(sp, "[OK] Store GUI: paquete instalado\n");
                                             } else {
                                                 unsafe { STORE_PROGRESS = 0; }
-                                                fs.status = String::from("Error de instalacion (red o paquete)");
+                                                fs.status = String::from("Error de instalacion (red)");
                                             }
                                         }
-                                        _ => { fs.status = String::from("Selecciona un paquete del catalogo"); }
+                                        _ => { fs.status = String::from("Selecciona una app"); }
                                     }
                                 }
                             }
@@ -933,9 +1045,16 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                     }
                 }
             }
-            if released { unsafe{ DRAG=None; DRAG_ICON=None; } }
+            if released { unsafe{ DRAG=None; DRAG_ICON=None; RESIZE=None; } }
             if unsafe{DRAG.is_some()} && left {
                 if let Some((i,dx,dy)) = unsafe{DRAG} { unsafe{ WINS[i].g.x = CUR_X-dx; WINS[i].g.y = CUR_Y-dy; } need_redraw=true; }
+            }
+            if unsafe{RESIZE.is_some()} && left {
+                if let Some(i) = unsafe{RESIZE} { unsafe {
+                    let g = WINS[i].g;
+                    WINS[i].g.w = (CUR_X - g.x).max(220);
+                    WINS[i].g.h = (CUR_Y - g.y).max(140);
+                } need_redraw=true; }
             }
             if unsafe{DRAG_ICON.is_some()} && left {
                 if let Some((i,dx,dy)) = unsafe{DRAG_ICON} { unsafe{ ICONS[i].0 = (CUR_X-dx).max(0); ICONS[i].1 = (CUR_Y-dy).max(0); } need_redraw=true; }

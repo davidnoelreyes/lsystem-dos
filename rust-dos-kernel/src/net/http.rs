@@ -35,13 +35,17 @@ pub fn http_get(ip:[u8;4], port:u16, path:&str, out:&mut [u8]) -> Option<usize> 
             (p.mac, [10,0,2,15u8])
         }
     };
-    // ARP resolve: broadcast a la IP destino
+    // Enrutado: si el destino no esta en nuestra subred, se usa el gateway.
+    let our_ip_chk = [10u8,0,2,15];
+    let same_subnet = ip[0]==our_ip_chk[0] && ip[1]==our_ip_chk[1] && ip[2]==our_ip_chk[2];
+    let neighbor = if same_subnet { ip } else { [10u8,0,2,2] }; // gateway slirp
+    // ARP resolve del vecino (destino o gateway)
     let mut arp = [0u8;60];
     for i in 0..6 { arp[i]=0xFF; }
     arp[6..12].copy_from_slice(&our_mac); arp[12]=0x08; arp[13]=0x06;
     arp[14]=0x00; arp[15]=0x01; arp[16]=0x08; arp[17]=0x00; arp[18]=6; arp[19]=4;
     arp[20]=0x00; arp[21]=1;
-    arp[22..28].copy_from_slice(&our_mac); arp[28..32].copy_from_slice(&our_ip); arp[38..42].copy_from_slice(&ip);
+    arp[22..28].copy_from_slice(&our_mac); arp[28..32].copy_from_slice(&our_ip); arp[38..42].copy_from_slice(&neighbor);
     let _ = unsafe { super::pktdrv::send_frame_direct(&arp) };
     let mut dst_mac = [0x52,0x55,0x0a,0x00,0x02,0x02]; // QEMU slirp default gateway mac fallback
     let mut rx=[0u8;1536];
