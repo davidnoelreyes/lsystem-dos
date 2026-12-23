@@ -1006,7 +1006,10 @@ pub fn dispatch(regs: &mut Regs) {
             let mut seg = 0u64;
             let mut off = 0u16;
             let vec = unsafe { state().vectors[int_num] } as usize;
-            if vec == 0 { seg = 0xFFFF; off = 0x0000; } else { encode_far(vec, &mut seg, &mut off); }
+            if int_num == 0x34 {
+                // InDOS flag pointer: 0070:0000 -> byte 0 (nunca "en DOS")
+                seg = 0x0070; off = 0x0000;
+            } else if vec == 0 { seg = 0xFFFF; off = 0x0000; } else { encode_far(vec, &mut seg, &mut off); }
             regs.es = seg;
             regs.set_bx(off);
             ok(regs, 0);

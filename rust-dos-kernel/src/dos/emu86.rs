@@ -30,13 +30,14 @@ pub struct Cpu8086 {
     pub fault: bool,
     addr_cache: Option<(u8,u16,u16)>,
     rep_next: Option<u8>,
+    seg_ov: Option<u16>,
 }
 
 impl Cpu8086 {
     pub fn new() -> Self {
         Self {
             ax: 0, bx: 0, cx: 0, dx: 0, si: 0, di: 0, bp: 0, sp: 0xFFFE,
-            ip: 0x100, cs: 0, ds: 0, es: 0, ss: 0, flags: 0x0002, halted: false, fault: false, addr_cache: None, rep_next: None,
+            ip: 0x100, cs: 0, ds: 0, es: 0, ss: 0, flags: 0x0002, halted: false, fault: false, addr_cache: None, rep_next: None, seg_ov: None,
         }
     }
 
@@ -119,20 +120,23 @@ impl Cpu8086 {
         let m = (modrm >> 6) & 3;
         let rm = modrm & 7;
         if m == 3 { return (0, 0); }
-        let mut seg = self.ds;
+        // segmento por defecto: SS para direccionamiento con BP, DS para el resto;
+        // un override explicito (CS/DS/ES/SS) gana siempre.
+        let mut seg = if rm == 2 || rm == 3 { self.ss } else { self.ds };
         let mut off: u16 = match rm {
             0 => self.bx.wrapping_add(self.si),
             1 => self.bx.wrapping_add(self.di),
-            2 => { seg = self.ss; self.bp.wrapping_add(self.si) }
-            3 => { seg = self.ss; self.bp.wrapping_add(self.di) }
+            2 => self.bp.wrapping_add(self.si),
+            3 => self.bp.wrapping_add(self.di),
             4 => self.si,
             5 => self.di,
-            6 => { if m == 0 { self.fetch16(mem) } else { seg = self.ss; self.bp } }
+            6 => { if m == 0 { self.fetch16(mem) } else { self.bp } }
             7 => self.bx,
             _ => 0,
         };
         if m == 1 { let d = self.fetch8(mem) as i8 as i16 as u16; off = off.wrapping_add(d); }
         else if m == 2 { let d = self.fetch16(mem); off = off.wrapping_add(d); }
+        if let Some(s) = self.seg_ov { seg = s; }
         self.addr_cache = Some((modrm, seg, off));
         (seg, off)
     }
@@ -262,13 +266,49 @@ impl Cpu8086 {
         if num == 0x10 {
             let ah = (self.ax >> 8) as u8;
             match ah {
-                0x00 => { unsafe { TEXT_ROW=0; TEXT_COL=0; } }
+                0x00 => { // set video mode (texto 80x25): limpia pantalla
+                    unsafe { TEXT_ROW=0; TEXT_COL=0; }
+                    for r in 0..25 { for c in 0..80 { let o=0xB8000+(r*80+c)*2; mem[o]=b' '; mem[o+1]=0x07; } }
+                }
                 0x02 => { unsafe { TEXT_ROW=(self.dx>>8) as usize %25; TEXT_COL=(self.dx&0xFF) as usize %80; } }
                 0x03 => { unsafe { self.dx=((TEXT_ROW as u16)<<8)|(TEXT_COL as u16); } self.cx = 0x0607; }
+                0x05 => {} // select page
                 0x06 | 0x07 => { let rows=self.ax as usize & 0xFF; let attr=((self.bx>>8) as u8) & 0x7F; text_scroll(mem, rows, attr); }
                 0x08 => { unsafe { self.ax = 0x0720 | (mem[0xB8000 + (TEXT_ROW*80+TEXT_COL)*2] as u16); } }
+                0x09 => { // escribir caracter+atributo en el cursor
+                    let ch=self.ax as u8; let attr=self.bx as u8; let cnt=core::cmp::min(self.cx, 80u16) as usize;
+                    for _ in 0..cnt {
+                        unsafe {
+                            let off=0xB8000 + (TEXT_ROW*80+TEXT_COL)*2;
+                            mem[off]=ch; mem[off+1]=attr;
+                            TEXT_COL+=1; if TEXT_COL>=80 { TEXT_COL=0; TEXT_ROW+=1; if TEXT_ROW>=25 { text_scroll(mem,1,0x07); TEXT_ROW=24; } }
+                        }
+                    }
+                }
+                0x0A => { // escribir caracter (mantiene atributo)
+                    let ch=self.ax as u8; let cnt=core::cmp::min(self.cx, 80u16) as usize;
+                    for _ in 0..cnt {
+                        unsafe {
+                            let off=0xB8000 + (TEXT_ROW*80+TEXT_COL)*2;
+                            mem[off]=ch;
+                            TEXT_COL+=1; if TEXT_COL>=80 { TEXT_COL=0; TEXT_ROW+=1; if TEXT_ROW>=25 { text_scroll(mem,1,0x07); TEXT_ROW=24; } }
+                        }
+                    }
+                }
                 0x0E => { teletype(mem, self.ax as u8, ((self.bx as u8) & 0x0F) | 0x07); }
                 0x0F => { self.ax = 0x5003; self.bx = 0; } // get video mode
+                0x13 => { // write string (BIOS extension)
+                    let cnt=core::cmp::min(self.cx as usize, 4096);
+                    let attr=self.bx as u8;
+                    let mut base=(((self.es as usize) << 4) + self.bp as usize) & 0xFFFFF;
+                    let al=self.ax as u8;
+                    for _ in 0..cnt {
+                        let ch=mem[base]; base+=1;
+                        if al & 2 != 0 { let a=mem[base]; base+=1; teletype(mem, ch, a); }
+                        else { teletype(mem, ch, if al & 1 != 0 { attr } else { 0x07 }); }
+                    }
+                    unsafe { TEXT_ROW=(self.dx>>8) as usize %25; TEXT_COL=(self.dx&0xFF) as usize %80; }
+                }
                 0x1A => { self.ax = 0x1A1A; self.bx = 0x0008; self.cx = 0x0000; }
                 _ => {}
             }
@@ -469,6 +509,7 @@ impl Cpu8086 {
                     let r = &mut RING[RING_N & 511];
                     r[0]=self.cs; r[1]=self.ip; r[2]=self.ax; r[3]=self.bx; r[4]=self.cx; r[5]=self.dx;
                     r[6]=self.si; r[7]=self.di; r[8]=self.bp; r[9]=self.sp; r[10]=self.ds; r[11]=self.es; r[12]=self.ss;
+                    FLAGS_LOG[RING_N & 511] = self.flags;
                     RING_N += 1;
                 }
             }
@@ -489,9 +530,7 @@ impl Cpu8086 {
             // REP con CX=0 no ejecuta la operacion de cadena
             if rep.is_some() && self.cx == 0 && matches!(op, 0xA4|0xA5|0xA6|0xA7|0xAA|0xAB|0xAC|0xAD|0xAE|0xAF) { continue; }
             let op_ip = self.ip.wrapping_sub(1);
-            // aplicar override simple: solo para ds por defecto en rm_addr
-            let saved_ds = self.ds;
-            if let Some(s) = seg_override { self.ds = s; }
+            self.seg_ov = seg_override;
             match op {
                 0x90 => {} // NOP
                 0x91..=0x97 => { let r=op-0x90; let tmp=self.ax; self.ax=self.get_reg16(r); self.set_reg16(r,tmp); } // XCHG AX,r16
@@ -791,8 +830,7 @@ impl Cpu8086 {
                     if self.cx != 0 && cont { self.ip = op_ip; self.rep_next = Some(rp); }
                 }
             }
-            // solo deshacer el override de segmento, no los cambios reales de DS
-            if seg_override.is_some() { self.ds = saved_ds; }
+            self.seg_ov = None;
         }
         if !self.halted && steps >= max_steps {
             unsafe { let mut s=SerialPort::com1(); let _=writeln!(s, "[emu86] limite de pasos CS:IP={:04X}:{:04X} DS={:04X}", self.cs, self.ip, self.ds); }
@@ -816,6 +854,7 @@ static mut EMU_MEM: [u8; MEM_SIZE] = [0; MEM_SIZE];
 static mut EXETRACE: u8 = 0; // 0 sin inicializar, 1 off, 2 on
 fn exetrace_on() -> bool { unsafe { if EXETRACE == 0 { EXETRACE = if crate::boot::cmdline_has(b"exetrace=1") { 2 } else { 1 }; } EXETRACE == 2 } }
 static mut RING: [[u16;13]; 512] = [[0;13]; 512];
+static mut FLAGS_LOG: [u16; 512] = [0; 512];
 static mut RING_N: usize = 0;
 static mut TEXT_ROW: usize = 0;
 static mut TEXT_COL: usize = 0;
@@ -943,6 +982,7 @@ fn prepare_exe(image: &[u8]) -> Option<Cpu8086> {
         for v in 0..256usize {
             mem[v*4]=0; mem[v*4+1]=0; mem[v*4+2]=0xFF; mem[v*4+3]=0xFF;
         }
+        bda_init(mem);
         // PSP:0Ah (direccion de terminacion, INT 22h) -> PSP:0 (INT 20h)
         mem[psp + 0x0A] = 0; mem[psp + 0x0B] = 0;
         mem[psp + 0x0C] = psp_seg as u8; mem[psp + 0x0D] = (psp_seg >> 8) as u8;
@@ -1027,10 +1067,23 @@ pub fn step_slice(steps: usize) -> u8 {
                 let _ = writeln!(sp, "RS {:04X}:{:04X} AX={:04X} BX={:04X} CX={:04X} DX={:04X} SI={:04X} DI={:04X} BP={:04X} SP={:04X} DS={:04X} ES={:04X}",
                     r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9],r[10],r[11]);
             }
+            let tw = u16::from_le_bytes([mem[0x2B0BC], mem[0x2B0BD]]);
+            let _ = writeln!(sp, "TABLA@2B0BC={:04X} instr@2900B={:02X} {:02X} {:02X} {:02X} {:02X}", tw,
+                mem[0x2900B],mem[0x2900C],mem[0x2900D],mem[0x2900E],mem[0x2900F]);
         }
         s.cpu.run(mem, steps);
         if s.cpu.halted {
             let st = if s.cpu.fault { 2 } else { 1 };
+            if exetrace_on() {
+                let mut sp = SerialPort::com1();
+                let n = RING_N;
+                let start = if n > 160 { n - 160 } else { 0 };
+                for k in start..n {
+                    let r = &RING[k & 511];
+                    let _ = writeln!(sp, "RE {:04X}:{:04X} AX={:04X} BX={:04X} CX={:04X} DX={:04X} SI={:04X} DI={:04X} BP={:04X} SP={:04X} DS={:04X} ES={:04X} SS={:04X} FL={:04X}",
+                        r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9],r[10],r[11],r[12], unsafe { FLAGS_LOG[(RING_N - n + k) & 511] });
+                }
+            }
             SESSION = None;
             st
         } else { 0 }
@@ -1046,6 +1099,23 @@ pub fn run_dos_image(image: &[u8]) -> bool {
     run_com(image)
 }
 
+/// BIOS Data Area minima como un PC real (equipment word, memoria, video...).
+fn bda_init(mem: &mut [u8; MEM_SIZE]) {
+    let w = |mem: &mut [u8; MEM_SIZE], a: usize, v: u16| { mem[a]=(v&0xFF) as u8; mem[a+1]=(v>>8) as u8; };
+    w(mem, 0x410, 0x0021);       // equipment: color 80x25 + floppy
+    w(mem, 0x413, 640);          // KB de memoria base
+    w(mem, 0x449, 0x0003);       // modo de video 3
+    w(mem, 0x44A, 80);           // columnas
+    w(mem, 0x44C, 0x1000);       // tamano pagina
+    w(mem, 0x44E, 0x0000);       // pagina activa
+    w(mem, 0x450, 0x0000);       // cursor
+    w(mem, 0x460, 0x0007);       // cursor shape
+    w(mem, 0x463, 0x03D4);       // CRTC port
+    w(mem, 0x465, 0x0029);       // modo CRT
+    w(mem, 0x46C, 0x0000);       // timer ticks
+    w(mem, 0x472, 0x1234);       // reset word (warm boot)
+    w(mem, 0x475, 1);            // numero de discos duros
+}
 fn prepare_com(image: &[u8]) -> Cpu8086 {
     unsafe {
         let mem = &mut *core::ptr::addr_of_mut!(EMU_MEM);
@@ -1055,6 +1125,7 @@ fn prepare_com(image: &[u8]) -> Cpu8086 {
         // PSP minimo en 0x0000 (para .COM simples)
         mem[0] = 0xCD; mem[1] = 0x20; // INT 20h
         mem[0x80] = 0; mem[0x81] = 0x0D;
+        bda_init(mem);
         let mut cpu = Cpu8086::new();
         cpu.cs=0; cpu.ds=0; cpu.es=0; cpu.ss=0; cpu.sp=0xFFFE;
         cpu
