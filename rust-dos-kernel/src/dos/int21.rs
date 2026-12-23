@@ -106,6 +106,8 @@ struct DosState {
     psp_seg: u16,
     mcb: McbArena,
     exit_code: u8,
+    switchar: u8,
+    machine_name: [u8; 16],
 }
 
 impl DosState {
@@ -137,6 +139,8 @@ impl DosState {
             psp_seg: 0x1000,
             mcb,
             exit_code: 0,
+            switchar: b'/',
+            machine_name: *b"L-SYSTEM\0\0\0\0\0\0\0\0",
         }
     }
 }
@@ -791,6 +795,27 @@ fn alloc_handle(state: &mut DosState, entry: DirEntry, flags: u8) -> DosResult<u
     Err(ERR_ACCESS)
 }
 
+fn create_handle(regs: &mut Regs, exclusive: bool) {
+    let s = unsafe { state() };
+    let r = match resolve_path(unsafe { fat() }, s, regs.ds, regs.dx(), true) {
+        Ok(v) => v,
+        Err(e) => { fail(regs, e); return; }
+    };
+    if exclusive {
+        let exists = unsafe { find_in_dir(fat(), r.parent, &r.name83) }.is_some();
+        if exists { fail(regs, 0x50); return; } // FILE EXISTS
+    }
+    let attr = (regs.cx() as u8) | ATTR_ARCHIVE;
+    let entry = match with_fat(|f| f.create_file(r.parent, r.name83, attr)) {
+        Ok(e) => e,
+        Err(e) => { fail(regs, e); return; }
+    };
+    match alloc_handle(unsafe { state() }, entry, 2) {
+        Ok(h) => ok(regs, h as u16),
+        Err(e) => fail(regs, e),
+    }
+}
+
 fn alloc_handle_existing(state: &mut DosState, fh: FileHandle) -> Option<u8> {
     for (i, slot) in state.handles.iter_mut().enumerate() {
         if slot.is_none() { *slot = Some(fh); return Some(i as u8); }
@@ -1154,6 +1179,103 @@ pub fn dispatch(regs: &mut Regs) {
             let psp = unsafe { state().psp_seg };
             ok(regs, psp);
         }
+        0x0B => { // CHECK INPUT STATUS (kernel: sin consola pendiente)
+            ok(regs, 0);
+        }
+        0x29 => { // PARSE FILENAME (FCB, portado de FcbParseFname de FreeDOS)
+            let src = far_ptr(regs.ds, regs.si()) as *const u8;
+            let dst = far_ptr(regs.es, regs.di()) as *mut u8;
+            let rd = |o: usize| unsafe { core::ptr::read_volatile(src.add(o)) };
+            let sep = |c: u8| matches!(c, 0 | b' ' | b'\t' | b',' | b';' | b'=' | b'+' | b'/' | b'[' | b']' | b'<' | b'>' | b'|' | b'"' | b':' | b'.');
+            let mut i = 0usize;
+            while matches!(rd(i), b' ' | b'\t' | b',' | b';' | b'=' | b'+' | b'/' | b'[' | b']' | b'<' | b'>' | b'|' | b'"') { i += 1; }
+            let mut al: u8 = 0;
+            if rd(i + 1) == b':' {
+                let d = rd(i).to_ascii_uppercase();
+                if (b'A'..=b'Z').contains(&d) { i += 2; } else { al = 0xFF; }
+            }
+            let mut name = [b' '; 11];
+            let mut wild = false;
+            let mut n = 0usize;
+            while n < 8 {
+                let c = rd(i);
+                if sep(c) { break; }
+                if c == b'*' { for k in n..8 { name[k] = b'?'; } wild = true; i += 1; n = 8; break; }
+                if c == b'?' { wild = true; }
+                name[n] = c.to_ascii_uppercase(); n += 1; i += 1;
+            }
+            while !sep(rd(i)) { i += 1; }
+            if rd(i) == b'.' {
+                i += 1;
+                let mut e = 0usize;
+                while e < 3 {
+                    let c = rd(i);
+                    if sep(c) { break; }
+                    if c == b'*' { for k in e..3 { name[8 + k] = b'?'; } wild = true; i += 1; e = 3; break; }
+                    if c == b'?' { wild = true; }
+                    name[8 + e] = c.to_ascii_uppercase(); e += 1; i += 1;
+                }
+            }
+            if al == 0 { al = if wild { 1 } else { 0 }; }
+            for k in 0..11 { unsafe { core::ptr::write_volatile(dst.add(k), name[k]); } }
+            regs.rsi = regs.si().wrapping_add(i as u16) as u64;
+            regs.set_al(al);
+        }
+        0x37 => { // SWITCH CHARACTER
+            match regs.al() {
+                0x00 => { let sw = unsafe { state().switchar }; regs.set_dx((regs.dx() & 0xFF00) | sw as u16); ok(regs, 0); }
+                0x01 => { unsafe { state().switchar = regs.dl_byte(); } ok(regs, 0); }
+                _ => fail(regs, ERR_FUNC),
+            }
+        }
+        0x38 => { // COUNTRY INFO
+            let dx = regs.dx();
+            if dx == 0xFFFF { ok(regs, 1); }
+            else {
+                let addr = far_ptr(regs.ds, dx);
+                let mut info = [0u8; 34];
+                info[0..2].copy_from_slice(&1u16.to_le_bytes());   // pais 1 (US)
+                info[2..4].copy_from_slice(&437u16.to_le_bytes()); // code page
+                info[4] = 0;                                       // formato fecha: mm/dd/yy
+                info[5..9].copy_from_slice(b"$\0\0\0");            // simbolo moneda
+                info[9..11].copy_from_slice(b",\0");               // miles
+                info[11..13].copy_from_slice(b".\0");              // decimal
+                info[13..15].copy_from_slice(b"/\0");              // fecha
+                info[15..17].copy_from_slice(b":\0");              // hora
+                info[17] = 0;                                     // formato moneda
+                info[18] = 2;                                     // digitos
+                info[19] = 0;                                     // formato hora 12h
+                info[24..26].copy_from_slice(b",\0");              // separador de datos
+                write_mem_abs(addr, &info);
+                regs.set_bx(1); ok(regs, 1);
+            }
+        }
+        0x5B => { // CREATE NEW (exclusivo)
+            create_handle(regs, true);
+        }
+        0x5C => { // LOCK/UNLOCK: mono-tarea, se acepta
+            if regs.al() > 1 { fail(regs, ERR_FUNC); } else { ok(regs, 0); }
+        }
+        0x5E => { // MACHINE NAME
+            match regs.al() {
+                0x00 => {
+                    let addr = far_ptr(regs.ds, regs.dx());
+                    let nm = unsafe { state().machine_name };
+                    write_mem_abs(addr, &nm);
+                    regs.set_cx(8); ok(regs, 0);
+                }
+                0x01 => {
+                    let addr = far_ptr(regs.ds, regs.dx());
+                    let mut nm = [0u8; 16];
+                    for k in 0..16 { nm[k] = unsafe { read_volatile((addr + k) as *const u8) }; }
+                    unsafe { state().machine_name = nm; }
+                    ok(regs, 0);
+                }
+                _ => fail(regs, ERR_FUNC),
+            }
+         }
+        0x67 => { ok(regs, 0); } // SET HANDLE COUNT (aceptado)
+        0x6A => { ok(regs, 0); } // COMMIT FILE (escrituras inmediatas)
         0x47 => {
             // GET CWD (DL=drive, DS:SI=64-byte buffer)
             let s = unsafe { state() };
@@ -1168,28 +1290,8 @@ pub fn dispatch(regs: &mut Regs) {
             write_mem_abs(base, &buf);
             ok(regs, 0x0100);
         }
-        0x3C => {
-            // CREAT / TRUNCATE
-            let s = unsafe { state() };
-            let r = match resolve_path(unsafe { fat() }, s, regs.ds, regs.dx(), true) {
-                Ok(v) => v,
-                Err(e) => {
-                    fail(regs, e);
-                    return;
-                }
-            };
-            let attr = (regs.cx() as u8) | ATTR_ARCHIVE;
-            let entry = match with_fat(|f| f.create_file(r.parent, r.name83, attr)) {
-                Ok(e) => e,
-                Err(e) => {
-                    fail(regs, e);
-                    return;
-                }
-            };
-            match alloc_handle(unsafe { state() }, entry, 2) {
-                Ok(h) => ok(regs, h as u16),
-                Err(e) => fail(regs, e),
-            }
+        0x3C => { // CREAT / TRUNCATE
+            create_handle(regs, false);
         }
         0x3D => {
             // OPEN
