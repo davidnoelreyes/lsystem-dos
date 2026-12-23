@@ -805,6 +805,9 @@ const FCB_TIME: usize = 0x16;
 const FCB_CREC: usize = 0x20;
 const FCB_RREC: usize = 0x21;
 
+static mut DPB_BUF: [u8; 0x21] = [0; 0x21];
+static mut LOL_BUF: [u8; 0x30] = [0; 0x30];
+
 fn m_rd8(a: usize) -> u8 { unsafe { core::ptr::read_volatile(a as *const u8) } }
 fn m_rd16(a: usize) -> u16 { m_rd8(a) as u16 | ((m_rd8(a + 1) as u16) << 8) }
 fn m_rd32(a: usize) -> u32 { m_rd16(a) as u32 | ((m_rd16(a + 2) as u32) << 16) }
@@ -1297,7 +1300,12 @@ pub fn dispatch(regs: &mut Regs) {
             if int_num == 0x34 {
                 // InDOS flag pointer: 0070:0000 -> byte 0 (nunca "en DOS")
                 seg = 0x0070; off = 0x0000;
-            } else if vec == 0 { seg = 0xFFFF; off = 0x0000; } else { encode_far(vec, &mut seg, &mut off); }
+            } else if vec == 0 { seg = 0xFFFF; off = 0x0000; }
+            else if crate::dos::emu86::session_active() {
+                // direccion real-mode equivalente (los programas no entienden FLAT)
+                seg = ((vec >> 4) & 0xFFFF) as u64;
+                off = (vec & 0xF) as u16;
+            } else { encode_far(vec, &mut seg, &mut off); }
             regs.es = seg;
             regs.set_bx(off);
             ok(regs, 0);
@@ -1539,6 +1547,96 @@ pub fn dispatch(regs: &mut Regs) {
          }
         0x67 => { ok(regs, 0); } // SET HANDLE COUNT (aceptado)
         0x6A => { ok(regs, 0); } // COMMIT FILE (escrituras inmediatas)
+        0x32 => { // GET DPB
+            let bpb = unsafe { *fat().bpb() };
+            let mut dpb = [0u8; 0x21];
+            dpb[0] = 2; // unidad C:
+            dpb[1] = 0;
+            dpb[2..4].copy_from_slice(&bpb.bytes_per_sector.to_le_bytes());
+            dpb[4] = bpb.sectors_per_cluster.saturating_sub(1);
+            let mut shift = 0u8; let mut n = bpb.sectors_per_cluster;
+            while n > 1 { n >>= 1; shift += 1; }
+            dpb[5] = shift;
+            dpb[6..8].copy_from_slice(&bpb.reserved_sectors.to_le_bytes());
+            dpb[8] = bpb.num_fats;
+            dpb[9..11].copy_from_slice(&bpb.root_entry_count.to_le_bytes());
+            dpb[11..13].copy_from_slice(&(bpb.first_data_sector as u16).to_le_bytes());
+            dpb[13..15].copy_from_slice(&((bpb.cluster_count + 2) as u16).to_le_bytes());
+            dpb[15..17].copy_from_slice(&(bpb.fat_size_sectors as u16).to_le_bytes());
+            dpb[17..19].copy_from_slice(&0u16.to_le_bytes()); // primer sector dir
+            dpb[19..21].copy_from_slice(&0u16.to_le_bytes()); // segmento dir
+            dpb[21] = 0xF8; // media descriptor
+            dpb[22] = 0xFF;
+            dpb[23..27].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // siguiente DPB: fin
+            if crate::dos::emu86::session_active() {
+                crate::dos::emu86::poke_linear((crate::dos::emu86::SCRATCH_SEG as usize) << 4, &dpb);
+                regs.ds = crate::dos::emu86::SCRATCH_SEG as u64;
+                regs.set_bx(0);
+            } else {
+                let mut seg = 0u64; let mut off = 0u16; encode_far(core::ptr::addr_of!(DPB_BUF) as usize, &mut seg, &mut off); regs.ds = seg; regs.set_bx(off);
+            }
+            ok(regs, 0);
+        }
+        0x52 => { // LIST OF LISTS
+            let mut lol = [0u8; 0x30];
+            if crate::dos::emu86::session_active() {
+                // DPB en 0060:0000, LoL en 0060:0040
+                lol[0..2].copy_from_slice(&0u16.to_le_bytes());
+                lol[2..4].copy_from_slice(&crate::dos::emu86::SCRATCH_SEG.to_le_bytes());
+                crate::dos::emu86::poke_linear(((crate::dos::emu86::SCRATCH_SEG as usize) << 4) + 0x40, &lol);
+                regs.ds = crate::dos::emu86::SCRATCH_SEG as u64;
+                regs.set_bx(0x40);
+            } else {
+                let mut seg = 0u64; let mut off = 0u16; encode_far(core::ptr::addr_of!(LOL_BUF) as usize, &mut seg, &mut off); regs.ds = seg; regs.set_bx(off);
+            }
+            ok(regs, 0);
+        }
+        0x5A => { // CREATE TEMP FILE
+            let (raw, len) = read_cstr(regs.ds, regs.dx(), 0);
+            let mut sep = 0usize;
+            for i in 0..len { if raw[i] == b'\\' { sep = i + 1; } }
+            let prefix = &raw[..sep];
+            let tmpl = &raw[sep..len];
+            let mut made: Option<(u8, [u8; 11], [u8; 13], usize)> = None;
+            for k in 0u16..16 {
+                let hex = [b"0123456789ABCDEF"[((k >> 4) & 0xF) as usize], b"0123456789ABCDEF"[(k & 0xF) as usize]];
+                let mut comp = [0u8; 13];
+                let cl = core::cmp::min(tmpl.len(), 12);
+                comp[..cl].copy_from_slice(&tmpl[..cl]);
+                if cl >= 2 { comp[cl - 2] = hex[0]; comp[cl - 1] = hex[1]; }
+                let n83 = to_name83(&comp[..cl]);
+                let parent = unsafe { state().cwd };
+                if unsafe { find_in_dir(fat(), parent, &comp[..cl]) }.is_some() { continue; }
+                if let Ok(e) = with_fat(|f| f.create_file(parent, n83, ATTR_ARCHIVE)) {
+                    made = Some((k as u8, n83, comp, cl));
+                    let _ = e;
+                    break;
+                }
+            }
+            match made {
+                Some((_k, _n83, comp, cl)) => {
+                    // reescribir el nombre generado en el buffer del llamante
+                    let addr = far_ptr(regs.ds, regs.dx());
+                    write_mem_abs(addr, prefix);
+                    write_mem_abs(addr + sep, &comp[..cl]);
+                    write_mem_abs(addr + sep + cl, &[0u8]);
+                    let parent = unsafe { state().cwd };
+                    let entry = unsafe { find_in_dir(fat(), parent, &comp[..cl]) };
+                    match entry {
+                        Some(e) => match alloc_handle(unsafe { state() }, e, 2) { Ok(h) => ok(regs, h as u16), Err(e2) => fail(regs, e2) },
+                        None => fail(regs, ERR_FILE),
+                    }
+                }
+                None => fail(regs, 0x50), // ya existen todos
+            }
+        }
+        0x69 => { // GET/SET SERIAL NUMBER
+            let drive = (regs.bx() & 0xFF) as u8;
+            if drive != 0 && drive != 3 { fail(regs, ERR_INVALID_DRIVE); }
+            else if regs.al() == 0 { regs.set_bx(0x1234); regs.set_cx(0x5678); ok(regs, 0); }
+            else if regs.al() == 1 { ok(regs, 0); } // set: aceptado
+            else { fail(regs, ERR_FUNC); }
+        }
         0x47 => {
             // GET CWD (DL=drive, DS:SI=64-byte buffer)
             let s = unsafe { state() };

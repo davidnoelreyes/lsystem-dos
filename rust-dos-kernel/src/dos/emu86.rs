@@ -242,7 +242,12 @@ impl Cpu8086 {
                     }
                 }
             }
+            let ds0 = regs.ds; let es0 = regs.es;
             int21::dispatch(&mut regs);
+            // devolver al programa los cambios de segmento que haga DOS
+            // (32h/35h/52h/5Dh...), solo si son punteros reales, no FLAT del kernel
+            if regs.ds != ds0 && (regs.ds & (1u64<<63)) == 0 { self.ds = regs.ds as u16; }
+            if regs.es != es0 && (regs.es & (1u64<<63)) == 0 { self.es = regs.es as u16; }
             if ah == 0x4A && !regs.carry() {
                 // PSP:02h = nuevo tope tras resize (ES + BX)
                 let top = self.es.wrapping_add(self.bx);
@@ -1033,6 +1038,13 @@ fn key_ascii(sc: u8) -> u8 {
         0x2C..=0x32 => b"zxcvbnm"[(sc - 0x2C) as usize],
         _ => 0,
     }
+}
+
+/// Segmento de area de sistema del DOS emulado (para estructuras que el
+/// kernel devuelve por puntero a los programas: DPB, List of Lists...).
+pub const SCRATCH_SEG: u16 = 0x0060;
+pub fn poke_linear(addr: usize, data: &[u8]) {
+    unsafe { let mem = &mut *core::ptr::addr_of_mut!(EMU_MEM); for (i, b) in data.iter().enumerate() { mem[(addr + i) & 0xFFFFF] = *b; } }
 }
 
 /// Carga una imagen en memoria y deja la CPU lista (sin ejecutar).
