@@ -209,6 +209,36 @@
       "size_bytes": 140842,
       "sha256": "46252bbab40cfae0ec8793724cadced2163f3770f3f28c6b123d08352f143046",
       "download_url": "/packages/readntfs-1.0.zip"
+    },
+    {
+      "id": "heretic",
+      "name": "Heretic",
+      "version": "1.3",
+      "category": "Juegos",
+      "arch": "emu86",
+      "install_dir": "C:\\GAMES\\HERETIC",
+      "executable": "HERETIC.EXE",
+      "args": "",
+      "icon": "ICON.PNG",
+      "size_bytes": 15532466,
+      "sha256": "01688b955be3cac57cdba7703bae08b7a23a78052a2f311dc3622b09b23de579",
+      "download_url": "/packages/heretic-1.3.zip",
+      "icon_url": "/icons/heretic.png"
+    },
+    {
+      "id": "doom2",
+      "name": "Doom2",
+      "version": "1.0",
+      "category": "Juegos",
+      "arch": "emu86",
+      "install_dir": "C:\\GAMES\\DOOM2",
+      "executable": "DOOM2.EXE",
+      "args": "",
+      "icon": "ICON.PNG",
+      "size_bytes": 15799561,
+      "sha256": "13b0e6792c623d463b3713d20413f9b163119f5da8acf3c67db4e5483d522fb2",
+      "download_url": "/packages/doom2-1.0.zip",
+      "icon_url": "/icons/doom2.png"
     }
   ]
 }

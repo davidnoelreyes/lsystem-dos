@@ -399,6 +399,13 @@ pub fn layout() -> KeyboardLayout { engine().layout }
 pub fn layout_name() -> &'static str { match layout() { KeyboardLayout::EsSpain=>"ES", KeyboardLayout::EsLatam=>"LA", KeyboardLayout::UsQwerty=>"US" } }
 pub fn char_to_cp437_byte(c: char) -> u8 { char_to_cp437(c) }
 
+/// Tabla CP437 (0x80..0xFF) en Unicode, para interpretar la pantalla de texto DOS.
+const CP437_HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■";
+pub fn cp437_to_char(b: u8) -> char {
+    if b < 0x80 { return b as char; }
+    CP437_HIGH.chars().nth((b - 0x80) as usize).unwrap_or('?')
+}
+
 static mut CHAR_Q: [u8; 256] = [0; 256];
 static mut CHAR_H: usize = 0;
 static mut CHAR_T: usize = 0;

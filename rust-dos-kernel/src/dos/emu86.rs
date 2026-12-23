@@ -488,8 +488,7 @@ impl Cpu8086 {
                 let mut n = mem[base + 1] as usize;
                 loop {
                     match pop_dos_key() {
-                        Some(sc) => {
-                            let ch = key_ascii(sc);
+                        Some(ch) => {
                             if ch == 13 {
                                 mem[(base + 2 + n) & 0xFFFFF] = 13;
                                 mem[(base + 1) & 0xFFFFF] = (n + 1) as u8;
@@ -524,7 +523,7 @@ impl Cpu8086 {
                 let mut n = 0usize;
                 while n < cnt {
                     match pop_dos_key() {
-                        Some(sc) => { let ch = key_ascii(sc); mem[(base + n) & 0xFFFFF] = ch; n += 1; if ch == 13 { break; } }
+                        Some(ch) => { mem[(base + n) & 0xFFFFF] = ch; n += 1; if ch == 13 { break; } }
                         None => { if session_active() { self.ip = self.ip.wrapping_sub(2); } break; }
                     }
                 }
@@ -538,7 +537,7 @@ impl Cpu8086 {
             if matches!(ah, 0x01 | 0x07 | 0x08) || (ah == 0x06 && (self.dx as u8) == 0xFF) {
                 // entrada de consola desde la cola de teclado DOS
                 match pop_dos_key() {
-                    Some(sc) => { self.ax = (self.ax & 0xFF00) | key_ascii(sc) as u16; }
+                    Some(ch) => { self.ax = (self.ax & 0xFF00) | ch as u16; }
                     None => {
                         self.ax &= 0xFF00;
                         // bloqueo real (solo AH=01/07/08): reintentar INT 21h
@@ -840,7 +839,7 @@ impl Cpu8086 {
             match ah {
                 0x00 | 0x10 => {
                     match pop_dos_key() {
-                        Some(sc) => self.ax = ((sc as u16) << 8) | key_ascii(sc) as u16,
+                        Some(ch) => self.ax = ((scan_of(ch) as u16) << 8) | ch as u16,
                         None => {
                             self.ax = 0;
                             // bloqueo real: reintentar el INT 16h (CD 16) mientras no haya tecla
@@ -850,7 +849,7 @@ impl Cpu8086 {
                 }
                 0x01 | 0x11 => {
                     match peek_dos_key() {
-                        Some(sc) => { self.ax = ((sc as u16) << 8) | key_ascii(sc) as u16; self.flags &= !0x40; }
+                        Some(ch) => { self.ax = ((scan_of(ch) as u16) << 8) | ch as u16; self.flags &= !0x40; }
                         None => { self.flags |= 0x40; }
                     }
                 }
@@ -1438,7 +1437,10 @@ pub fn take_text_screen(out:&mut [u8]) -> usize {
             }
             for col in 0..len {
                 let ch = mem[0xB8000 + (row*80 + col)*2];
-                if n<out.len() { out[n]= if ch>=0x20 && ch<0x7F { ch } else { b' ' }; n+=1; }
+                let c = crate::input::keymap::cp437_to_char(ch);
+                let mut ub = [0u8; 4];
+                let us = c.encode_utf8(&mut ub).len();
+                for k in 0..us { if n<out.len() { out[n]=ub[k]; n+=1; } }
             }
             if n<out.len() { out[n]=b'\n'; n+=1; }
             if len>0 { last=n; }
@@ -1546,19 +1548,17 @@ static mut KT: usize = 0;
 pub fn session_active() -> bool { unsafe { SESSION.is_some() } }
 pub fn stop_session() { unsafe { SESSION = None; } }
 
-pub fn push_dos_key(sc: u8) {
-    unsafe { let n = (KH + 1) % 64; if n != KT { KQ[KH] = sc; KH = n; } }
+/// Encola un caracter ya traducido por el layout de teclado (CP437).
+pub fn push_dos_char(ch: char) {
+    let b = crate::input::keymap::char_to_cp437_byte(ch);
+    unsafe { let n = (KH + 1) % 64; if n != KT { KQ[KH] = b; KH = n; } }
 }
 fn peek_dos_key() -> Option<u8> { unsafe { if KH == KT { None } else { Some(KQ[KT]) } } }
 fn pop_dos_key() -> Option<u8> { unsafe { let k = peek_dos_key()?; KT = (KT + 1) % 64; Some(k) } }
-
-fn key_ascii(sc: u8) -> u8 {
-    match sc {
-        0x01 => 27, 0x0E => 8, 0x0F => 9, 0x1C => 13, 0x39 => b' ',
-        0x02..=0x0B => b"1234567890"[(sc - 0x02) as usize],
-        0x10..=0x19 => b"qwertyuiop"[(sc - 0x10) as usize],
-        0x1E..=0x26 => b"asdfghjkl"[(sc - 0x1E) as usize],
-        0x2C..=0x32 => b"zxcvbnm"[(sc - 0x2C) as usize],
+/// Codigo de scancode aproximado para el BIOS (AH) segun el caracter ASCII.
+fn scan_of(c: u8) -> u8 {
+    match c {
+        13 => 0x1C, 27 => 0x01, 8 => 0x0E, 9 => 0x0F, 32 => 0x39,
         _ => 0,
     }
 }

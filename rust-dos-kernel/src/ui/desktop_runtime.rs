@@ -1125,11 +1125,12 @@ pub fn run(fb: &mut Framebuffer) -> ! {
         while let Some(sc) = ps2::pop_scancode() {
             let mut sp=SerialPort::com1(); let _=write!(sp, "[PS2-SC] {:02X} consume\n", sc);
             need_redraw=true;
+            let ch_opt = crate::input::keymap::engine().feed_ps2_set1(sc);
             if crate::dos::emu86::session_active() {
-                crate::dos::emu86::push_dos_key(sc);
+                // al programa DOS le llega el caracter ya traducido (layout ES/LATAM/US)
+                if let Some(ch)=ch_opt { crate::dos::emu86::push_dos_char(ch); }
                 continue;
             }
-            let ch_opt = crate::input::keymap::engine().feed_ps2_set1(sc);
             let t = unsafe{ top_win() };
             let term_focus = unsafe{ WINS[t].visible && WINS[t].app==App::Term };
             let explorer_focus = unsafe{ WINS[t].visible && WINS[t].app==App::Explorer };
