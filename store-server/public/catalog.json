@@ -239,6 +239,19 @@
       "sha256": "13b0e6792c623d463b3713d20413f9b163119f5da8acf3c67db4e5483d522fb2",
       "download_url": "/packages/doom2-1.0.zip",
       "icon_url": "/icons/doom2.png"
+    },
+    {
+      "id": "anstest",
+      "name": "ANSI Test",
+      "version": "1.0",
+      "category": "Herramientas",
+      "arch": "emu86",
+      "install_dir": "C:\\APPS\\Herramientas\\anstest",
+      "executable": "ANSTEST.COM",
+      "args": "",
+      "size_bytes": 419,
+      "sha256": "a3c5304876631a4bc11f116b4ac8ffeada2ed584e9f503fd61ad42ac0519f421",
+      "download_url": "/packages/anstest-1.0.zip"
     }
   ]
 }

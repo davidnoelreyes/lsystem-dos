@@ -1390,8 +1390,28 @@ fn io_in8(port: u16) -> u8 {
 fn io_in16(port: u16) -> u16 { io_in8(port) as u16 | ((io_in8(port.wrapping_add(1)) as u16) << 8) }
 static mut VGA_TOG: u8 = 0;
 
+static mut ANSI_STATE: u8 = 0;
+
+fn clear_text_screen(mem:&mut [u8; MEM_SIZE], attr:u8) {
+    for r in 0..25 { for c in 0..80 { let o=0xB8000+(r*80+c)*2; mem[o]=b' '; mem[o+1]=attr; } }
+}
+
 fn teletype(mem:&mut [u8; MEM_SIZE], ch:u8, attr:u8) {
     unsafe {
+        // secuencias ANSI (como ANSI.SYS): se consumen, no se muestran
+        if ANSI_STATE != 0 {
+            if (0x40..=0x7E).contains(&ch) {
+                match ch {
+                    b'J' => { clear_text_screen(mem, attr); TEXT_ROW = 0; TEXT_COL = 0; }
+                    b'K' => { for c in 0..80 { let o=0xB8000+(TEXT_ROW*80+c)*2; mem[o]=b' '; } }
+                    b'H' | b'f' => { TEXT_ROW = 0; TEXT_COL = 0; }
+                    _ => {}
+                }
+                ANSI_STATE = 0;
+            }
+            return;
+        }
+        if ch == 0x1B { ANSI_STATE = 1; return; }
         match ch {
             b'\r' => TEXT_COL = 0,
             b'\n' => { TEXT_COL = 0; TEXT_ROW += 1; }

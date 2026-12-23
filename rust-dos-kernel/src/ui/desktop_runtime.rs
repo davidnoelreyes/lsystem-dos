@@ -88,12 +88,22 @@ fn store_parse(body: &str, origen: &str) {
     unsafe { STORE_MSG = Some(format!("Catalogo {}: {} paquetes", origen, items.len())); STORE_ITEMS = Some(items); }
 }
 
+/// Carga sincrona del catalogo (para el comando STORE del Terminal).
+fn store_load_sync() {
+    if unsafe { STORE_ITEMS.is_some() } { return; }
+    let mut buf = [0u8; 32*1024];
+    match crate::net::store_selftest::fetch_catalog(&mut buf) {
+        Some(n) => store_parse(core::str::from_utf8(&buf[..n]).unwrap_or(""), "del servidor"),
+        None => { unsafe { STORE_MSG = Some(String::from("Sin red: catalogo no disponible")); } }
+    }
+}
+
 fn store_load() {
     if unsafe { STORE_ITEMS.is_some() } { return; }
     unsafe { PENDING_CATALOG = true; }
     return;
     #[allow(unreachable_code)]
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; 32*1024];
     match crate::net::store_selftest::fetch_catalog(&mut buf) {
         Some(n) => store_parse(core::str::from_utf8(&buf[..n]).unwrap_or(""), "del servidor"),
         None => {
@@ -408,18 +418,19 @@ fn run_cmd(line:&str, term:&mut TermState, fs:&mut FsState){
         _ if up == "STORE" || up.starts_with("STORE ") => {
             let rest = line.trim().get(5..).unwrap_or("").trim();
             if rest.is_empty() || rest.eq_ignore_ascii_case("LIST") {
-                store_load();
+                store_load_sync();
                 match unsafe { STORE_ITEMS.as_ref() } {
                     Some(v) => { for it in v.iter() { term.lines.push(format!("{} v{} [{}] - {}", it.name, it.version, it.id, it.category)); } }
                     None => { term.lines.push(String::from("Catalogo no disponible (red)")); }
                 }
             } else if rest.to_ascii_uppercase().starts_with("INSTALL ") {
                 let id = rest.get(8..).unwrap_or("").trim();
-                store_load();
+                store_load_sync();
                 let item = unsafe { STORE_ITEMS.as_ref() }.and_then(|v| v.iter().find(|it| it.id.eq_ignore_ascii_case(id)))
                     .map(|it| (it.id.clone(), it.name.clone(), it.category.clone(), it.url.clone()));
                 match item {
                     Some((id, name, cat, url)) => {
+                        { let mut sp=SerialPort::com1(); let _=write!(sp, "[STORE] item id={} name={} cat={} url={}\n", id, name, cat, url); }
                         term.lines.push(format!("Instalando {}...", id));
                         let n = crate::net::store_selftest::install_package(&id, &name, &cat, &url);
                         if n > 0 {
@@ -902,7 +913,7 @@ pub fn run(fb: &mut Framebuffer) -> ! {
         // tareas diferidas del Store (no bloquean el repintado previo)
         if unsafe { PENDING_CATALOG } {
             unsafe { PENDING_CATALOG = false; }
-            let mut buf = [0u8; 8192];
+            let mut buf = [0u8; 32*1024];
             match crate::net::store_selftest::fetch_catalog(&mut buf) {
                 Some(n) => store_parse(core::str::from_utf8(&buf[..n]).unwrap_or(""), "del servidor"),
                 None => { unsafe { STORE_MSG = Some(String::from("Sin red: catalogo no disponible")); } }

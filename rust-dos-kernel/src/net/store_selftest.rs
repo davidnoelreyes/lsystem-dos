@@ -12,7 +12,7 @@ pub fn run() {
     if !has { let _ = writeln!(s, "[INFO] App Store: sin NIC activa, omitido"); return; }
 
     // Descargar catalog.json desde 10.0.2.2:18081 (hostfwd) o 8080
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; 32*1024];
     let mut got = None;
     for port in [8080u16, 18081u16] {
         if let Some(n) = super::http::http_get([10,0,2,2], port, "/catalog.json", &mut buf) {
@@ -91,7 +91,17 @@ pub fn ensure_nic() {
 /// Descarga catalog.json del servidor del Store.
 pub fn fetch_catalog(out: &mut [u8]) -> Option<usize> {
     ensure_nic();
-    super::http::http_get(STORE_IP, STORE_PORT, "/catalog.json", out).filter(|&n| n > 10)
+    // reintentar si la descarga llega incompleta (red sin retransmisiones completas)
+    for _ in 0..3 {
+        if let Some(n) = super::http::http_get(STORE_IP, STORE_PORT, "/catalog.json", out) {
+            if n > 10 {
+                let mut last = 0u8;
+                for &b in out[..n].iter().rev() { if !(b == b' ' || b == b'\n' || b == b'\r' || b == b'\t') { last = b; break; } }
+                if last == b'}' { return Some(n); }
+            }
+        }
+    }
+    None
 }
 
 /// Descarga e instala un paquete `id` por URL en C:\APPS\<ID> y crea el
@@ -165,7 +175,7 @@ pub fn install_package(id: &str, name: &str, category: &str, url: &str) -> usize
 pub fn install_from_network() -> usize {
     let mut s = crate::arch::serial::SerialPort::com1();
     ensure_nic();
-    let mut cat = [0u8; 8192];
+    let mut cat = [0u8; 32*1024];
     let cn = match super::http::http_get(STORE_IP, STORE_PORT, "/catalog.json", &mut cat) {
         Some(n) if n > 10 => n,
         _ => { let _ = writeln!(s, "[WARN] Store GUI: sin red (catalog.json)"); return 0; }

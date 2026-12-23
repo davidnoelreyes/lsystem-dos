@@ -472,9 +472,12 @@ pub extern "C" fn kernel_main(magic: u32, info_addr: u32) -> ! {
                 } } }
                 let _ = core::fmt::Write::write_fmt(&mut s, format_args!("[OK] NET: {} NIC(s) PCI detectada(s).\n", nic_count));
                 net::selftest::log_detected_nics();
-                if nic_count > 0 && (crate::boot::cmdline_has(b"storetest=1") || crate::boot::cmdline_has(b"mode=djgpp_pm")) { 
+                // NIC lista desde el arranque (el Store se abre sin esperar DHCP)
+                if nic_count > 0 {
                     net::selftest::run_e1000_dhcp_test();
-                    net::store_selftest::run();
+                    if crate::boot::cmdline_has(b"storetest=1") || crate::boot::cmdline_has(b"mode=djgpp_pm") {
+                        net::store_selftest::run();
+                    }
                 }
             }
 
