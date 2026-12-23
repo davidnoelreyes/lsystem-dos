@@ -133,20 +133,26 @@ fn log_sc(sc:u8, src:&str) {
 }
 
 pub fn handle_keyboard_irq() {
-    let status = unsafe { inb(STATUS) };
-    if status & 0x01 == 0 { return; }
-    if status & 0x20 != 0 { return; }
-    let sc = unsafe { inb(DATA) };
-    log_sc(sc, "irq");
-    push_key(sc);
+    // drenar todos los bytes de teclado pendientes (evita perdidas bajo carga)
+    for _ in 0..64 {
+        let status = unsafe { inb(STATUS) };
+        if status & 0x01 == 0 { break; }
+        if status & 0x20 != 0 { break; } // dato de raton: lo maneja IRQ12
+        let sc = unsafe { inb(DATA) };
+        log_sc(sc, "irq");
+        push_key(sc);
+    }
 }
 
 pub fn handle_mouse_irq() {
-    let status = unsafe { inb(STATUS) };
-    if status & 0x01 == 0 { return; }
-    if status & 0x20 == 0 { return; }
-    let byte = unsafe { inb(DATA) };
-    handle_mouse_byte(byte);
+    // drenar todos los bytes de raton pendientes
+    for _ in 0..64 {
+        let status = unsafe { inb(STATUS) };
+        if status & 0x01 == 0 { break; }
+        if status & 0x20 == 0 { break; } // dato de teclado: lo maneja IRQ1
+        let byte = unsafe { inb(DATA) };
+        handle_mouse_byte(byte);
+    }
 }
 
 /// Polling fallback: drena el controlador PS/2 (teclado y ratón).

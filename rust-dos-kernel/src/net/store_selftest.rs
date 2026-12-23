@@ -90,8 +90,9 @@ pub fn fetch_catalog(out: &mut [u8]) -> Option<usize> {
     super::http::http_get([10,0,2,2], 8080, "/catalog.json", out).filter(|&n| n > 10)
 }
 
-/// Descarga e instala un paquete por URL en C:\APPS\STORE. Devuelve archivos extraidos.
-pub fn install_package(url: &str) -> usize {
+/// Descarga e instala un paquete `id` por URL en C:\APPS\<ID> y crea el
+/// acceso directo C:\DESKTOP\<ID>.LNK (NAME|TARGET). Devuelve archivos extraidos.
+pub fn install_package(id: &str, name: &str, url: &str) -> usize {
     let mut s = crate::arch::serial::SerialPort::com1();
     ensure_nic();
     static mut ZBUF: [u8; 64*1024] = [0; 64*1024];
@@ -101,15 +102,39 @@ pub fn install_package(url: &str) -> usize {
         _ => { let _ = writeln!(s, "[WARN] Store GUI: no se pudo descargar {}", url); return 0; }
     };
     let _ = writeln!(s, "[OK] Store GUI: paquete descargado ({} bytes) {}", zn, url);
+    let idu = id.to_ascii_uppercase();
+    // C:\APPS\<ID>
     let _ = crate::dos::int21::chdir_simple(b"\\");
     let _ = crate::dos::int21::mkdir_cwd(b"APPS");
     let _ = crate::dos::int21::chdir_simple(b"APPS");
-    let _ = crate::dos::int21::mkdir_cwd(b"STORE");
-    let _ = crate::dos::int21::chdir_simple(b"STORE");
+    let _ = crate::dos::int21::mkdir_cwd(idu.as_bytes());
+    let _ = crate::dos::int21::chdir_simple(idu.as_bytes());
     let files = extract_zip_store(&zip[..zn]);
-    if files > 0 { let _ = crate::dos::int21::write_text_cwd(b"STORE.LNK", b"..\\STORE\\README.TXT\r\n"); }
+    // ejecutable desde APPINFO.INI
+    let mut exe = [0u8; 13]; let mut exe_len = 0usize;
+    let mut ini = [0u8; 512];
+    if let Ok(n) = crate::dos::int21::read_file_cwd(b"APPINFO.INI", &mut ini) {
+        if let Some(p) = find_bytes(&ini[..n], b"executable = ") {
+            let st = p + b"executable = ".len();
+            let mut i = st;
+            while i < n && ini[i] != b'\r' && ini[i] != b'\n' && exe_len < 12 { exe[exe_len] = ini[i]; exe_len += 1; i += 1; }
+        }
+    }
+    // acceso directo de escritorio
+    if files > 0 && exe_len > 0 {
+        let _ = crate::dos::int21::chdir_simple(b"\\");
+        let _ = crate::dos::int21::mkdir_cwd(b"DESKTOP");
+        let _ = crate::dos::int21::chdir_simple(b"DESKTOP");
+        let mut lnk = alloc::format!("{}.LNK", idu);
+        let mut target = alloc::format!("C:\\APPS\\{}", idu); target.push('\\');
+        for k in 0..exe_len { target.push(exe[k] as char); }
+        let content = alloc::format!("{}|{}", name, target);
+        let _ = crate::dos::int21::write_text_cwd(lnk.as_bytes(), content.as_bytes());
+        lnk.clear();
+        let _ = writeln!(s, "[OK] Store GUI: acceso directo C:\\DESKTOP: {}", content);
+    }
     let _ = crate::dos::int21::chdir_simple(b"\\");
-    let _ = writeln!(s, "[OK] Store GUI: {} archivos instalados en C:\\APPS\\STORE", files);
+    let _ = writeln!(s, "[OK] Store GUI: {} archivos instalados en C:\\APPS\\{}", files, idu);
     files
 }
 
@@ -180,7 +205,7 @@ fn extract_zip_store(zip:&[u8]) -> usize {
             if !(name.last()==Some(&b'/')) {
                 if method == 0 && comp == uncomp {
                     // write file (flatten path to 8.3-ish simple name)
-                    let mut out_name = [b'_'; 11];
+                    let mut out_name = [b' '; 11];
                     // take basename
                     let mut base = name;
                     if let Some(pos) = name.iter().rposition(|&c| c==b'/' ) { base = &name[pos+1..]; }
@@ -195,8 +220,16 @@ fn extract_zip_store(zip:&[u8]) -> usize {
                     out_name[8..11].copy_from_slice(&ext);
                     if bi==0 { out_name[0]=b'F'; out_name[1]=b'I'; out_name[2]=b'L'; out_name[3]=b'E'; }
                     let data = &zip[data_off..data_off+comp];
-                    let _ = crate::dos::write_text_cwd(&out_name, data);
-                    count += 1;
+                    // nombre ASCII 8.3 real: "NAME.EXT" (no los 11 bytes crudos)
+                    let mut ascii = [0u8; 13]; let mut al = 0usize;
+                    for k in 0..8 { if out_name[k] != b' ' { ascii[al] = out_name[k]; al += 1; } }
+                    let mut has_ext = false;
+                    for k in 8..11 { if out_name[k] != b' ' { has_ext = true; } }
+                    if has_ext {
+                        ascii[al] = b'.'; al += 1;
+                        for k in 8..11 { if out_name[k] != b' ' { ascii[al] = out_name[k]; al += 1; } }
+                    }
+                    if crate::dos::write_text_cwd(&ascii[..al], data).is_ok() { count += 1; }
                 }
                 // method != 0 (DEFLATE) not supported in this minimal extractor
             }

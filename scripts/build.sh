@@ -100,7 +100,7 @@ else
     # -F fuerza FAT32 (con 64 MiB el resto de heuristicas daria FAT16)
     mformat -i build/fat.img -F ::
 fi
-mmd -i build/fat.img ::/SYSTEM ::/APPS ::/DOCS
+mmd -i build/fat.img ::/SYSTEM ::/APPS ::/DOCS ::/TEST
 mcopy -i build/fat.img build/fat_root/AUTOEXEC.BAT ::/AUTOEXEC.BAT
 mcopy -i build/fat.img build/fat_root/README.TXT ::/README.TXT
 mcopy -i build/fat.img build/fat_root/DOCS/NOTES.TXT ::/DOCS/NOTES.TXT
@@ -108,25 +108,24 @@ mcopy -i build/fat.img "build/fat_root/DOCS/Guia de inicio rapido.txt" "::/DOCS/
 mcopy -i build/fat.img build/fat_root/SYSTEM/CONFIG.SYS ::/SYSTEM/CONFIG.SYS
 mcopy -i build/fat.img build/fat_root/SYSTEM/CONFIG.BAK ::/SYSTEM/CONFIG.BAK
 mcopy -i build/fat.img build/fat_root/APPS/DEMO.TXT ::/APPS/DEMO.TXT
-mcopy -i build/fat.img build/fat_root/HELLO.COM ::/HELLO.COM
-mcopy -i build/fat.img build/fat_root/VERDOS.COM ::/VERDOS.COM
-mcopy -i build/fat.img build/fat_root/VERDOS.COM ::/APPS/VERDOS.COM
-mcopy -i build/fat.img build/fat_root/CAT.COM ::/CAT.COM
-mcopy -i build/fat.img build/fat_root/KEYECHO.COM ::/KEYECHO.COM
-mcopy -i build/fat.img build/fat_root/API.COM ::/API.COM
-mcopy -i build/fat.img build/fat_root/FCBTEST.COM ::/FCBTEST.COM
-mcopy -i build/fat.img build/fat_root/TMPTEST.COM ::/TMPTEST.COM
-mcopy -i build/fat.img build/fat_root/SYSTEST.COM ::/SYSTEST.COM
-mcopy -i build/fat.img build/fat_root/DISKTEST.COM ::/DISKTEST.COM
-mcopy -i build/fat.img build/fat_root/MOUSETEST.COM ::/MOUSETEST.COM
-mcopy -i build/fat.img build/fat_root/FPUTEST.COM ::/FPUTEST.COM
-mcopy -i build/fat.img build/fat_root/PARENT.COM ::/PARENT.COM
-mcopy -i build/fat.img build/fat_root/CHILD.COM ::/CHILD.COM
-mcopy -i build/fat.img build/fat_root/PARENT2.COM ::/PARENT2.COM
-mcopy -i build/fat.img build/fat_root/CONSOLE.COM ::/CONSOLE.COM
-mcopy -i build/fat.img build/fat_root/DISK25.COM ::/DISK25.COM
-mcopy -i build/fat.img build/fat_root/CHILD2.EXE ::/CHILD2.EXE
-mcopy -i build/fat.img build/fat_root/MZDEMO.EXE ::/MZDEMO.EXE
+mcopy -i build/fat.img build/fat_root/HELLO.COM ::/TEST/HELLO.COM
+mcopy -i build/fat.img build/fat_root/VERDOS.COM ::/TEST/VERDOS.COM
+mcopy -i build/fat.img build/fat_root/CAT.COM ::/TEST/CAT.COM
+mcopy -i build/fat.img build/fat_root/KEYECHO.COM ::/TEST/KEYECHO.COM
+mcopy -i build/fat.img build/fat_root/API.COM ::/TEST/API.COM
+mcopy -i build/fat.img build/fat_root/FCBTEST.COM ::/TEST/FCBTEST.COM
+mcopy -i build/fat.img build/fat_root/TMPTEST.COM ::/TEST/TMPTEST.COM
+mcopy -i build/fat.img build/fat_root/SYSTEST.COM ::/TEST/SYSTEST.COM
+mcopy -i build/fat.img build/fat_root/DISKTEST.COM ::/TEST/DISKTEST.COM
+mcopy -i build/fat.img build/fat_root/MOUSETEST.COM ::/TEST/MOUSETEST.COM
+mcopy -i build/fat.img build/fat_root/FPUTEST.COM ::/TEST/FPUTEST.COM
+mcopy -i build/fat.img build/fat_root/PARENT.COM ::/TEST/PARENT.COM
+mcopy -i build/fat.img build/fat_root/CHILD.COM ::/TEST/CHILD.COM
+mcopy -i build/fat.img build/fat_root/PARENT2.COM ::/TEST/PARENT2.COM
+mcopy -i build/fat.img build/fat_root/CONSOLE.COM ::/TEST/CONSOLE.COM
+mcopy -i build/fat.img build/fat_root/DISK25.COM ::/TEST/DISK25.COM
+mcopy -i build/fat.img build/fat_root/CHILD2.EXE ::/TEST/CHILD2.EXE
+mcopy -i build/fat.img build/fat_root/MZDEMO.EXE ::/TEST/MZDEMO.EXE
 mcopy -i build/fat.img "build/fat_root/Notas de la version 0.1.txt" "::/Notas de la version 0.1.txt"
 # Programa de prueba externo (si existe)
 if [ -f "/home/administrador/Descargas/exe/readntfs/READNTFS.EXE" ]; then

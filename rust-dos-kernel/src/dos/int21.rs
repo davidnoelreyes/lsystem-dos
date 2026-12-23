@@ -286,6 +286,22 @@ pub fn cwd_is_root() -> bool {
 
 /// Cambia directorio actual por componente/nombre simple (o "..", o "\" para raiz).
 pub fn chdir_simple(name: &[u8]) -> Result<(), u16> {
+    // rutas con separadores: resolver componente a componente
+    if name != b"\\" && name != b"/" && name.iter().any(|&c| c == b'\\' || c == b'/') {
+        let mut i = 0usize;
+        if name.first() == Some(&b'\\') || name.first() == Some(&b'/') { chdir_simple(b"\\")?; i = 1; }
+        while i < name.len() {
+            while i < name.len() && (name[i] == b'\\' || name[i] == b'/') { i += 1; }
+            if i >= name.len() { break; }
+            let st = i;
+            while i < name.len() && name[i] != b'\\' && name[i] != b'/' { i += 1; }
+            let mut comp = &name[st..i];
+            if comp.len() >= 2 && comp[1] == b':' { comp = &comp[2..]; }
+            if comp.is_empty() { continue; }
+            chdir_simple(comp)?;
+        }
+        return Ok(());
+    }
     if name.is_empty() || name == b"\\" || name == b"/" {
         let s = unsafe { state() };
         s.cwd = None;

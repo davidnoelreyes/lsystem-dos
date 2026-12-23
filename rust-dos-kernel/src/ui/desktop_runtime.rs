@@ -68,8 +68,10 @@ fn store_load() {
         None => { unsafe { STORE_MSG = Some(String::from("Sin red: catalogo no disponible")); } }
     }
 }
-static mut ICONS: [(i32,i32);9] = [(24,24),(24,96),(24,168),(24,240),(24,312),(24,384),(24,520),(120,520),(216,520)];
-static FILE_ICONS: [&str;3] = ["HELLO.COM","VERDOS.COM","MZDEMO.EXE"];
+static mut ICONS: [(i32,i32);6] = [(24,24),(24,96),(24,168),(24,240),(24,312),(24,384)];
+struct Shortcut { name: String, target: String }
+static mut SHORTCUTS: Option<Vec<Shortcut>> = None;
+static SHORTCUT_POS: [(i32,i32);4] = [(120,520),(216,520),(120,600),(216,600)];
 static mut DRAG_ICON: Option<(usize,i32,i32)> = None;
 static mut LAST_DESK_CLICK: Option<(i32,i32,u32)> = None;
 static mut CUR_X: i32 = 512; static mut CUR_Y: i32 = 384;
@@ -184,6 +186,47 @@ fn run_dos_file(cmdline:&str, term:&mut TermState){
         None => { term.lines.push(format!("{}: no encontrado (ni en cwd ni en PATH)", nm)); }
     }
     if term.lines.len()>200 { let d=term.lines.len()-200; term.lines.drain(0..d); }
+}
+
+fn app_color(name:&str)->u32{
+    let mut h:u32=0; for b in name.bytes() { h=h.wrapping_mul(31).wrapping_add(b as u32); }
+    let pal=[0xFF0078D4u32,0xFFC42B1C,0xFF107C10,0xFF8764B8,0xFFCA5010,0xFF038387];
+    pal[(h as usize)%pal.len()]
+}
+
+unsafe fn draw_app_icon(buf:&mut OzoneBuffer, x:i32, y:i32, label:&str){
+    let col=app_color(label);
+    grfx2::rectfill(buf, x, y, 34, 34, col);
+    grfx2::rect(buf, x, y, 34, 34, rgb(0xFF,0xFF,0xFF));
+    let ch=label.as_bytes().first().copied().unwrap_or(b'?').to_ascii_uppercase();
+    let base=(ch as usize)*16;
+    for ry in 0..16usize { let row=crate::font::FONT_DATA[base+ry]; for rx in 0..8 { if (row>>(7-rx))&1==1 { grfx2::put_pixel(buf, x+13+rx as i32, y+9+ry as i32, rgb(0xFF,0xFF,0xFF)); } } }
+}
+
+/// Carga los accesos directos de C:\DESKTOP\*.LNK (formato NAME|TARGET).
+fn shortcuts_load(){
+    let mut names: [[u8;13]; 8] = [[0;13]; 8];
+    let mut lens = [0usize; 8];
+    let mut ns = 0usize;
+    let _ = crate::dos::int21::chdir_simple(b"\\DESKTOP");
+    let _ = crate::dos::int21::for_each_cwd_entry(|e| {
+        let (n, l) = e.short_name();
+        if e.is_dir() || ns >= 8 { return; }
+        if l >= 4 && l <= 12 && n[l-4..l].eq_ignore_ascii_case(b".LNK") { names[ns][..l].copy_from_slice(&n[..l]); lens[ns] = l; ns += 1; }
+    });
+    let mut v: Vec<Shortcut> = Vec::new();
+    for k in 0..ns {
+        let mut buf=[0u8;128];
+        if let Ok(m)=crate::dos::int21::read_file_cwd(&names[k][..lens[k]], &mut buf) {
+            let t=core::str::from_utf8(&buf[..m]).unwrap_or("");
+            if let Some((name,target))=t.split_once('|') {
+                v.push(Shortcut{ name:String::from(name), target:String::from(target) });
+            }
+        }
+    }
+    let _ = crate::dos::int21::chdir_simple(b"\\");
+    { let mut sp=SerialPort::com1(); let _=write!(sp, "[DESK] accesos directos: {}\n", v.len()); for sc in v.iter() { let _=write!(sp, "[DESK]  {} -> {}\n", sc.name, sc.target); } }
+    unsafe { SHORTCUTS = Some(v); }
 }
 
 fn cwd_str() -> String {
@@ -332,8 +375,15 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
     let theme = ozd::DesktopTheme::ozone_phoenix();
     ozd::draw_wallpaper(buf, &theme);
     // desktop icons (movibles)
-    let names = ["Term","Files","Store","Config","Hermes","Webamp","HELLO.COM","VERDOS.COM","MZDEMO.EXE"];
-    for i in 0..9 { let (ix,iy)=unsafe{ICONS[i]}; ozd::draw_icon(buf, ix, iy, false); draw_text_ascii(buf, ix-4, iy+42, names[i], rgb(0xFF,0xFF,0xFF)); }
+    let names = ["Term","Files","Store","Config","Hermes","Webamp"];
+    for i in 0..6 { let (ix,iy)=unsafe{ICONS[i]}; ozd::draw_icon(buf, ix, iy, false); draw_text_ascii(buf, ix-4, iy+42, names[i], rgb(0xFF,0xFF,0xFF)); }
+    if let Some(v)=unsafe{SHORTCUTS.as_ref()} {
+        for (k,sc) in v.iter().enumerate().take(4) {
+            let (ix,iy)=SHORTCUT_POS[k];
+            unsafe { draw_app_icon(buf, ix, iy, &sc.name); }
+            draw_text_ascii(buf, ix-4, iy+42, &sc.name, rgb(0xFF,0xFF,0xFF));
+        }
+    }
 
     let labels = ["Terminal","Explorer","Store","Config","Hermes","Webamp"];
     let mut active: [&str;6] = ["";6]; let mut an=0usize;
@@ -514,6 +564,7 @@ pub fn run(fb: &mut Framebuffer) -> ! {
     let mut ed = EditorState::new();
     let mut hermes = HermesState::new();
     let mut webamp = WebampState::new();
+    shortcuts_load();
     // AUTOEXEC.BAT al arrancar (como DOS)
     unsafe { SHELL_ENV = Some(crate::dos::freecom::env::Env::new()); }
     {
@@ -604,14 +655,23 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                     if hit.is_none() {
                         // desktop icons (mover / doble click para abrir)
                         let mut icon_hit: Option<usize> = None;
-                        for ii in 0..9usize { let (ix,iy)=unsafe{ICONS[ii]}; if mx>=ix && mx<=ix+48 && my>=iy && my<=iy+56 { icon_hit=Some(ii); break; } }
+                        for ii in 0..6usize { let (ix,iy)=unsafe{ICONS[ii]}; if mx>=ix && mx<=ix+48 && my>=iy && my<=iy+56 { icon_hit=Some(ii); break; } }
+                        if icon_hit.is_none() {
+                            let nsc = unsafe { SHORTCUTS.as_ref().map(|v| v.len()).unwrap_or(0) };
+                            for k in 0..nsc.min(4) { let (ix,iy)=SHORTCUT_POS[k]; if mx>=ix && mx<=ix+48 && my>=iy && my<=iy+56 { icon_hit=Some(100+k); break; } }
+                        }
                         if let Some(ii)=icon_hit {
                             let now = pit::ticks() as u32;
-                            let dbl = match unsafe{LAST_DESK_CLICK} { Some((lx,ly,lt)) => (lx-mx).abs()<6 && (ly-my).abs()<6 && now.wrapping_sub(lt)<60 && unsafe{DRAG_ICON.is_none()}, None=>false };
+                            let dbl = match unsafe{LAST_DESK_CLICK} { Some((lx,ly,lt)) => (lx-mx).abs()<6 && (ly-my).abs()<6 && now.wrapping_sub(lt)<100, None=>false };
+                            { let mut sp=SerialPort::com1(); let _=write!(sp, "[DESK] click icon ii={} pos={},{} last={:?} now={} dbl={} drag={}\n", ii, mx, my, unsafe{LAST_DESK_CLICK}, now, dbl, unsafe{DRAG_ICON.is_some()}); }
                             unsafe{ LAST_DESK_CLICK = Some((mx,my,now)); DRAG_ICON = Some((ii, mx-ICONS[ii].0, my-ICONS[ii].1)); }
                             if dbl {
                                 if ii<6 { unsafe{ WINS[ii].visible=true; bring_front(ii); if ii==1 { ls_into(&mut fs); } if ii==2 { store_load(); } } }
-                                else { unsafe{ WINS[0].visible=true; bring_front(0); } run_dos_file(FILE_ICONS[ii-6], &mut term); }
+                                else {
+                                    let target = unsafe { SHORTCUTS.as_ref().and_then(|v| v.get(ii-100)).map(|s| s.target.clone()) };
+                                    { let mut sp=SerialPort::com1(); let _=write!(sp, "[DESK] dbl shortcut ii={} target={:?}\n", ii, target); }
+                                    if let Some(t) = target { unsafe{ WINS[0].visible=true; bring_front(0); } run_dos_file(&t, &mut term); }
+                                }
                                 unsafe{ DRAG_ICON=None; }
                                 need_redraw = true;
                             }
@@ -682,15 +742,16 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                                 }
                                 // boton Instalar (paquete seleccionado)
                                 if mx>=c.x+12 && mx<=c.x+160 && my>=c.y+c.h-52 && my<=c.y+c.h-28 {
-                                    let url = unsafe { STORE_ITEMS.as_ref().and_then(|v| v.get(STORE_SEL)).map(|it| it.url.clone()) };
-                                    match url {
-                                        Some(url) if !url.is_empty() => {
+                                    let sel = unsafe { STORE_ITEMS.as_ref().and_then(|v| v.get(STORE_SEL)).map(|it| (it.id.clone(), it.name.clone(), it.url.clone())) };
+                                    match sel {
+                                        Some((id, name, url)) if !url.is_empty() => {
                                             fs.status = String::from("Instalando paquete...");
                                             unsafe { STORE_PROGRESS = 10; }
-                                            let nfiles = crate::net::store_selftest::install_package(&url);
+                                            let nfiles = crate::net::store_selftest::install_package(&id, &name, &url);
                                             if nfiles > 0 {
                                                 unsafe { STORE_PROGRESS = 100; }
-                                                fs.status = format!("Instalado en C:\\APPS\\STORE ({} archivos)", nfiles);
+                                                fs.status = format!("Instalado {} ({} archivos)", id, nfiles);
+                                                shortcuts_load();
                                                 let mut sp=SerialPort::com1(); let _=write!(sp, "[OK] Store GUI: paquete instalado desde red\n");
                                             } else {
                                                 unsafe { STORE_PROGRESS = 0; }

@@ -11,7 +11,7 @@ pub struct Env {
 impl Env {
     pub fn new() -> Self {
         let mut e = Self { vars: Vec::new() };
-        e.set("PATH", "C:\\;C:\\FDOS;C:\\APPS");
+        e.set("PATH", "C:\\;C:\\FDOS;C:\\APPS;C:\\TEST");
         e.set("COMSPEC", "C:\\COMMAND.COM");
         e.set("PROMPT", "$P$G");
         e.set("TEMP", "C:\\TMP");
