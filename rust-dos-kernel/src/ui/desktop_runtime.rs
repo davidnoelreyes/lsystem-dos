@@ -397,6 +397,7 @@ fn prompt_str() -> String {
 }
 
 fn run_cmd(line:&str, term:&mut TermState, fs:&mut FsState){
+    term.scroll = 0;
     term.lines.push(format!("{}> {}", cwd_str(), line));
     let up = line.trim().to_ascii_uppercase();
     match up.as_str() {
@@ -581,15 +582,29 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
         match w.app {
             App::Term => {
                 grfx2::rectfill(buf, c.x, c.y, c.w, c.h, rgb(0x08,0x10,0x18));
-                let max_lines = ((c.h - 40) / 16).max(1) as usize;
-                let start = term.lines.len().saturating_sub(max_lines);
+                let max_rows = ((c.h - 40) / 16).max(1) as usize;
+                let max_cols = (((c.w - 18) / 8).max(10)) as usize;
+                // ajustar lineas al ancho y aplicar scroll (PageUp/Down)
+                let mut rows: Vec<String> = Vec::new();
+                for line in term.lines.iter() {
+                    let chars: Vec<char> = line.chars().collect();
+                    if chars.is_empty() { rows.push(String::new()); continue; }
+                    let mut i = 0usize;
+                    while i < chars.len() {
+                        let j = (i + max_cols).min(chars.len());
+                        rows.push(chars[i..j].iter().collect());
+                        i = j;
+                    }
+                }
+                let scroll = (term.scroll.max(0) as usize).min(rows.len().saturating_sub(1));
+                let start = rows.len().saturating_sub(max_rows + scroll);
                 let mut y = c.y + 8;
-                for line in term.lines.iter().skip(start) {
-                    // simple glyph draw using grfx2 pixels via builtin font in ozone_gui screen? no font fn; draw placeholder bars
-                    // draw text as simple ascii using kernel font renderer through a tiny shim:
-                    draw_text_ascii(buf, c.x+8, y, line, rgb(0xD8,0xF0,0xD8));
+                for row in rows.iter().skip(start).take(max_rows) {
+                    draw_text_ascii(buf, c.x+8, y, row, rgb(0xD8,0xF0,0xD8));
                     y += 16;
                 }
+                // barra de scroll indicadora
+                if scroll > 0 { draw_text_ascii(buf, c.x+c.w-16, c.y+8, "^", rgb(0x80,0xC0,0x80)); }
                 // prompt
                 let py = c.y + c.h - 24;
                 grfx2::rectfill(buf, c.x+4, py-2, c.w-8, 20, rgb(0x10,0x20,0x30));
@@ -1146,6 +1161,21 @@ pub fn run(fb: &mut Framebuffer) -> ! {
             let mut sp=SerialPort::com1(); let _=write!(sp, "[PS2-SC] {:02X} consume\n", sc);
             need_redraw=true;
             let ch_opt = crate::input::keymap::engine().feed_ps2_set1(sc);
+            if !crate::dos::emu86::session_active() {
+                // PageUp/PageDown para el scroll del Terminal (secuencia E0 49 / E0 51)
+                static mut EXT: bool = false;
+                unsafe {
+                    if sc == 0xE0 { EXT = true; continue; }
+                    if EXT {
+                        if sc == 0x49 { term.scroll += 10; }
+                        else if sc == 0x51 { term.scroll = (term.scroll - 10).max(0); }
+                        else if sc == 0x47 { term.scroll = 0; }
+                        EXT = false;
+                        need_redraw = true;
+                        continue;
+                    }
+                }
+            }
             if crate::dos::emu86::session_active() {
                 // al programa DOS le llega el caracter ya traducido (layout ES/LATAM/US)
                 if let Some(ch)=ch_opt { crate::dos::emu86::push_dos_char(ch); }
