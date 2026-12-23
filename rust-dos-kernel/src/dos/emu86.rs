@@ -83,6 +83,55 @@ impl Cpu8086 {
 
     fn set_zs8(&mut self, v: u8) { self.flags &= !(0x0040 | 0x0080 | 0x0004); if v == 0 { self.flags |= 0x0040; } if v & 0x80 != 0 { self.flags |= 0x0080; } if (v.count_ones() & 1) == 0 { self.flags |= 0x0004; } }
     fn set_zs16(&mut self, v: u16) { self.flags &= !(0x0040 | 0x0080 | 0x0004); if v == 0 { self.flags |= 0x0040; } if v & 0x8000 != 0 { self.flags |= 0x0080; } if ((v as u8).count_ones() & 1) == 0 { self.flags |= 0x0004; } }
+    /// EXEC (INT 21h AH=4Bh AL=0) para programas .COM hijos (anidado).
+    fn exec_child(&mut self, mem:&mut [u8; MEM_SIZE], name_seg:u16, name_off:u16, pb_seg:u16, pb_off:u16) {
+        static mut CHILD_IMG: [u8; 64*1024] = [0; 64*1024];
+        static mut DEPTH: usize = 0;
+        let depth = unsafe { DEPTH };
+        if depth >= 2 { self.ax = 0x0008; self.flags |= 1; return; } // sin memoria
+        // nombre del programa
+        let nb = (((name_seg as usize) << 4) + name_off as usize) & 0xFFFFF;
+        let mut name = [0u8; 64];
+        let mut n = 0usize;
+        loop { let b = mem[(nb + n) & 0xFFFFF]; if b == 0 || n >= 63 { break; } name[n] = b; n += 1; }
+        if n == 0 { self.ax = 0x0002; self.flags |= 1; return; }
+        // cola de comando del bloque de parametros
+        let pb = (((pb_seg as usize) << 4) + pb_off as usize) & 0xFFFFF;
+        let tail_off = u16::from_le_bytes([mem[pb + 2], mem[(pb + 3) & 0xFFFFF]]);
+        let tail_seg = u16::from_le_bytes([mem[(pb + 4) & 0xFFFFF], mem[(pb + 5) & 0xFFFFF]]);
+        // cargar imagen
+        let img = unsafe { &mut *core::ptr::addr_of_mut!(CHILD_IMG) };
+        let len = match crate::dos::int21::read_file_cwd(&name[..n], img) { Ok(l) if l > 0 => l, _ => { self.ax = 0x0002; self.flags |= 1; return; } };
+        if len >= 2 && matches!(u16::from_le_bytes([img[0], img[1]]), 0x5A4D | 0x4D5A) {
+            // EXE hijo: aun no soportado de forma anidada
+            self.ax = 0x000B; self.flags |= 1; return;
+        }
+        let seg: u16 = 0x8000 + (depth as u16) * 0x1000;
+        let base = (seg as usize) << 4;
+        for i in 0..0x10000usize { mem[(base + i) & 0xFFFFF] = 0; }
+        // PSP
+        mem[base] = 0xCD; mem[base + 1] = 0x20;
+        mem[base + 0x80] = 0; mem[base + 0x81] = 0x0D;
+        if tail_seg != 0 || tail_off != 0 {
+            let tb = (((tail_seg as usize) << 4) + tail_off as usize) & 0xFFFFF;
+            let tl = mem[tb] as usize;
+            mem[base + 0x80] = tl as u8;
+            for i in 0..tl { mem[base + 0x81 + i] = mem[(tb + 1 + i) & 0xFFFFF]; }
+            mem[base + 0x81 + tl] = 0x0D;
+        }
+        mem[base + 0x0A] = 0; mem[base + 0x0B] = 0;
+        mem[base + 0x0C] = seg as u8; mem[base + 0x0D] = (seg >> 8) as u8;
+        // imagen .COM en seg:0x100
+        let cl = core::cmp::min(len, 0xFF00);
+        mem[base + 0x100..base + 0x100 + cl].copy_from_slice(&img[..cl]);
+        let mut child = Cpu8086::new();
+        child.cs = seg; child.ds = seg; child.es = seg; child.ss = seg; child.sp = 0xFFFE; child.ip = 0x100;
+        unsafe { DEPTH += 1; }
+        child.run(mem, 2_000_000);
+        unsafe { DEPTH -= 1; }
+        self.ax = 0;
+        self.flags &= !1;
+    }
     fn fpu_st(&self, i: usize) -> f64 { self.fpu[(self.fpu_top + i) & 7] }
     fn fpu_set(&mut self, i: usize, v: f64) { self.fpu[(self.fpu_top + i) & 7] = v; }
     fn fpu_push(&mut self, v: f64) {
@@ -412,6 +461,10 @@ impl Cpu8086 {
             // Para AH=4Ch terminar
             let ah = (self.ax >> 8) as u8;
             if ah == 0x4C || ah == 0x00 { self.halted = true; return; }
+            if ah == 0x4B && (self.ax & 0xFF) == 0 && session_active() {
+                self.exec_child(mem, self.ds, self.dx, self.es, self.bx);
+                return;
+            }
             if ah == 0x0B { // check input status
                 self.ax = (self.ax & 0xFF00) | if peek_dos_key().is_some() { 0xFF } else { 0 };
                 return;
