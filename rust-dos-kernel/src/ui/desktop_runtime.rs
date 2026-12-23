@@ -173,6 +173,13 @@ fn run_cmd(line:&str, term:&mut TermState, fs:&mut FsState){
             let fu = first.to_ascii_uppercase();
             if fu.ends_with(".COM") || fu.ends_with(".EXE") {
                 run_dos_file(line.trim(), term);
+            } else if fu.ends_with(".BAT") {
+                if unsafe { SHELL_ENV.is_none() } { unsafe { SHELL_ENV = Some(crate::dos::freecom::env::Env::new()); } }
+                let env = unsafe { SHELL_ENV.as_mut().unwrap() };
+                let mut io = crate::dos::freecom::cmds::Io::new();
+                let rc = crate::dos::freecom::batch::run_script(first, &[], env, &mut io);
+                if !io.out.is_empty() { for l in io.out.lines().take(40) { term.lines.push(String::from(l)); } }
+                else { term.lines.push(format!("batch rc={}", rc)); }
             } else {
                 if unsafe { SHELL_ENV.is_none() } { unsafe { SHELL_ENV = Some(crate::dos::freecom::env::Env::new()); } }
                 let env = unsafe { SHELL_ENV.as_mut().unwrap() };
@@ -420,6 +427,16 @@ pub fn run(fb: &mut Framebuffer) -> ! {
     let mut ed = EditorState::new();
     let mut hermes = HermesState::new();
     let mut webamp = WebampState::new();
+    // AUTOEXEC.BAT al arrancar (como DOS)
+    unsafe { SHELL_ENV = Some(crate::dos::freecom::env::Env::new()); }
+    {
+        let mut io = crate::dos::freecom::cmds::Io::new();
+        let env = unsafe { SHELL_ENV.as_mut().unwrap() };
+        let rc = crate::dos::freecom::batch::run_script("AUTOEXEC.BAT", &[], env, &mut io);
+        if !io.out.is_empty() { for l in io.out.lines().take(20) { term.lines.push(String::from(l)); } }
+        let mut sp=SerialPort::com1();
+        let _=write!(sp, "[OK] AUTOEXEC.BAT ejecutado rc={}\n", rc);
+    }
 
     let mut serial = SerialPort::com1();
     let rflags: u64; unsafe { core::arch::asm!("pushfq; pop {}", out(reg) rflags, options(nomem, preserves_flags)); }

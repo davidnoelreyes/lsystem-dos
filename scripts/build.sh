@@ -41,8 +41,8 @@ fi
 rm -rf build/fat.img build/fat_root
 # Contenido de ejemplo del disco DOS (nombres 8.3 + nombres largos VFAT)
 mkdir -p build/fat_root/SYSTEM build/fat_root/APPS build/fat_root/DOCS
-printf '@ECHO OFF\r\nECHO Bienvenido a rust-dos-kernel (Hito 1)\r\nPROMPT $P$G\r\n' > build/fat_root/AUTOEXEC.BAT
-printf 'rust-dos-kernel - Hito 1\r\n=======================\r\n\r\nEste volumen FAT ha sido creado por scripts/build.sh y lo lee el driver\r\nFAT12/16/32 escrito en Rust (no_std) del kernel.\r\n\r\nPrueba: DIR, COPY, CHKDSK, programas .EXE/.COM (hitos 2-4).\r\n' > build/fat_root/README.TXT
+printf '@ECHO OFF\r\nECHO Bienvenido a L-SYSTEM DOS\r\nPROMPT $P$G\r\n' > build/fat_root/AUTOEXEC.BAT
+printf 'L-SYSTEM DOS - Hito 1\r\n=======================\r\n\r\nEste volumen FAT ha sido creado por scripts/build.sh y lo lee el driver\r\nFAT12/16/32 escrito en Rust (no_std) del kernel.\r\n\r\nPrueba: DIR, COPY, CHKDSK, programas .EXE/.COM (hitos 2-4).\r\n' > build/fat_root/README.TXT
 printf 'Archivo de notas del sistema.\r\nLinea 2: FAT12 / FAT16 / FAT32.\r\n' > build/fat_root/DOCS/NOTES.TXT
 printf 'Documento con nombre largo VFAT para probar el parser LFN.\r\n' > "build/fat_root/DOCS/Guia de inicio rapido.txt"
 printf 'SYSTEM\r\n' > build/fat_root/SYSTEM/CONFIG.SYS
