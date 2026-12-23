@@ -1130,6 +1130,16 @@ fn find_next_entry(state: &mut DosState) -> DosResult<DirEntry> {
     found.ok_or(ERR_NO_MORE)
 }
 
+/// Acceso a sectores crudos del disco (servicios INT 13h del emulador).
+pub fn disk_total_sectors() -> u32 { unsafe { fat().bpb().total_sectors } }
+
+pub fn read_disk_raw(lba: u64, buf: &mut [u8; 512]) -> Result<(), u16> {
+    unsafe { fat() }.device_mut().read_sector(lba, buf).map_err(|_| ERR_ACCESS)
+}
+pub fn write_disk_raw(lba: u64, data: &[u8; 512]) -> Result<(), u16> {
+    unsafe { fat() }.device_mut().write_sector(lba, data).map_err(|_| ERR_ACCESS)
+}
+
 pub fn vector_linear(n: u8) -> usize { unsafe { state().vectors[n as usize] as usize } }
 
 fn encode_far(value: usize, seg: &mut u64, off: &mut u16) {

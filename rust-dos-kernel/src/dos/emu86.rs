@@ -319,6 +319,51 @@ impl Cpu8086 {
             }
             return;
         }
+        // INT 13h (disk BIOS) sobre el disco ATA montado
+        if num == 0x13 {
+            let ah = (self.ax >> 8) as u8;
+            let dl = self.dx as u8;
+            let mut status = 0u8;
+            if dl < 0x80 {
+                status = 0x01; // sin disquete emulado
+            } else {
+                match ah {
+                    0x00 => {} // reset
+                    0x08 => { // parametros de unidad
+                        let total = unsafe { crate::dos::int21::disk_total_sectors() };
+                        let spt = 63u32;
+                        let heads = 16u32;
+                        let cyls = (total / (spt * heads)).max(1);
+                        let c = cyls - 1;
+                        self.cx = (((c & 0xFF) as u16) << 8) | ((((c >> 8) & 0x03) as u16) << 6) | ((spt as u16) & 0x3F);
+                        self.dx = (((heads - 1) as u16) << 8) | 0x01;
+                    }
+                    0x02 | 0x03 => { // leer / escribir sectores
+                        let count = (self.ax & 0xFF) as u32;
+                        let cyl = (((self.cx & 0xC0) as u32) >> 6) | (((self.cx >> 8) as u32) << 2);
+                        let sec = (self.cx & 0x3F) as u32;
+                        let head = ((self.dx >> 8) & 0xFF) as u32;
+                        let lba = (cyl * 16 + head) * 63 + sec.saturating_sub(1);
+                        let buf_addr = (((self.es as usize) << 4) + self.bx as usize) & 0xFFFFF;
+                        for i in 0..count {
+                            if ah == 0x02 {
+                                let mut sb = [0u8; 512];
+                                if crate::dos::int21::read_disk_raw(lba as u64 + i as u64, &mut sb).is_err() { status = 0x04; break; }
+                                for k in 0..512 { mem[(buf_addr + (i as usize) * 512 + k) & 0xFFFFF] = sb[k]; }
+                            } else {
+                                let mut sb = [0u8; 512];
+                                for k in 0..512 { sb[k] = mem[(buf_addr + (i as usize) * 512 + k) & 0xFFFFF]; }
+                                if crate::dos::int21::write_disk_raw(lba as u64 + i as u64, &sb).is_err() { status = 0x0A; break; }
+                            }
+                        }
+                    }
+                    _ => status = 0x01,
+                }
+            }
+            self.ax = (self.ax & 0x00FF) | ((status as u16) << 8);
+            if status != 0 { self.flags |= 1; } else { self.flags &= !1; }
+            return;
+        }
         // INT 16h (keyboard BIOS)
         if num == 0x16 {
             let ah = (self.ax >> 8) as u8;
