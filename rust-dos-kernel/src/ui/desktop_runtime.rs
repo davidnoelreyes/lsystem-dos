@@ -137,7 +137,7 @@ fn run_dos_file(cmdline:&str, term:&mut TermState){
     match loaded {
         Some((n, used)) => {
             term.lines.clear();
-            term.lines.push(format!("C:\\> {}", line));
+            term.lines.push(format!("{}> {}", cwd_str(), line));
             if crate::dos::emu86::start_image(&buf[..n]) {
                 if !args.is_empty() { crate::dos::emu86::set_cmd_tail(args); }
                 { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] {} ({} bytes) emu8086 (sesion) args='{}'\n", used, n, args.trim()); }
@@ -150,8 +150,40 @@ fn run_dos_file(cmdline:&str, term:&mut TermState){
     if term.lines.len()>200 { let d=term.lines.len()-200; term.lines.drain(0..d); }
 }
 
+fn cwd_str() -> String {
+    let mut b = [0u8; 64];
+    let n = crate::dos::int21::cwd_display(&mut b);
+    String::from_utf8_lossy(&b[..n]).into_owned()
+}
+
+/// Expande PROMPT ($P ruta, $G >, $N unidad, $L <, $B |) o usa $P$G.
+fn prompt_str() -> String {
+    let mut tpl = String::from("$P$G");
+    if let Some(env) = unsafe { SHELL_ENV.as_ref() } {
+        if let Some(p) = env.get("PROMPT") { if !p.is_empty() { tpl = String::from(p); } }
+    }
+    let cwd = cwd_str();
+    let mut out = String::new();
+    let mut it = tpl.chars();
+    while let Some(c) = it.next() {
+        if c == '$' {
+            match it.next().unwrap_or(' ').to_ascii_uppercase() {
+                'P' => out.push_str(&cwd),
+                'G' => out.push('>'),
+                'N' => out.push('C'),
+                'L' => out.push('<'),
+                'B' => out.push('|'),
+                'T' => {}
+                _ => {}
+            }
+        } else { out.push(c); }
+    }
+    if out.is_empty() { out.push('>'); }
+    out
+}
+
 fn run_cmd(line:&str, term:&mut TermState, fs:&mut FsState){
-    term.lines.push(format!("C:\\> {}", line));
+    term.lines.push(format!("{}> {}", cwd_str(), line));
     let up = line.trim().to_ascii_uppercase();
     match up.as_str() {
         "VER" => { term.lines.push(String::from("L-SYSTEM DOS 1.0")); term.lines.push(String::from("Windows Manager L-SYSTEM")); }
@@ -162,10 +194,12 @@ fn run_cmd(line:&str, term:&mut TermState, fs:&mut FsState){
         "PWD" => { term.lines.push(fs.path.clone()); }
         _ if up.starts_with("CD ") => {
             let p=line.trim()[3..].trim();
-            if p==".." || p=="\\" { fs.path=String::from("C:\\"); }
-            else if !p.is_empty() { if fs.path.ends_with('\\') { fs.path.push_str(p); } else { fs.path.push('\\'); fs.path.push_str(p); } }
-            term.lines.push(format!("OK {}", fs.path));
-            ls_into(fs);
+            if !p.is_empty() {
+                match crate::dos::int21::chdir_simple(p.as_bytes()) {
+                    Ok(_) => { fs.path = cwd_str(); term.lines.push(format!("OK {}", fs.path)); ls_into(fs); }
+                    Err(_) => { term.lines.push(String::from("Directorio no encontrado")); }
+                }
+            } else { term.lines.push(cwd_str()); }
         }
         "" => {}
         _ => {
@@ -292,7 +326,7 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
                 // prompt
                 let py = c.y + c.h - 24;
                 grfx2::rectfill(buf, c.x+4, py-2, c.w-8, 20, rgb(0x10,0x20,0x30));
-                let prompt = format!("> {}", term.input);
+                let prompt = format!("{} {}", prompt_str(), term.input);
                 draw_text_ascii(buf, c.x+8, py, &prompt, rgb(0xA8,0xFF,0xA8));
             }
             App::Explorer => {

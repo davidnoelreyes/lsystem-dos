@@ -637,6 +637,30 @@ impl Cpu8086 {
             }
             return;
         }
+        // INT 15h (servicios varios del BIOS)
+        if num == 0x15 {
+            let ah = (self.ax >> 8) as u8;
+            match ah {
+                0x86 => { // esperar CX:DX microsegundos (limitado a 1s)
+                    let us = ((self.cx as u32) << 16) | self.dx as u32;
+                    let ticks = core::cmp::min(us / 10000, 100);
+                    let t0 = crate::arch::pit::ticks() as u32;
+                    while (crate::arch::pit::ticks() as u32).wrapping_sub(t0) < ticks.max(1) { core::hint::spin_loop(); }
+                    self.flags &= !1;
+                }
+                0x88 => { self.ax &= 0xFF00; self.flags &= !1; } // memoria extendida: 0 KB
+                0x24 => { self.ax = (self.ax & 0xFF00) | 0; self.flags &= !1; } // A20
+                0xC0 => { self.flags |= 1; } // sin configuracion de sistema
+                _ => { self.flags |= 1; }
+            }
+            return;
+        }
+        // INT 17h (impresora): todo OK, sin hardware
+        if num == 0x17 {
+            self.ax = (self.ax & 0xFF00) | 0x90;
+            self.flags &= !1;
+            return;
+        }
         // INT 1Ah (reloj del sistema)
         if num == 0x1A {
             let ah = (self.ax >> 8) as u8;

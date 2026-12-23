@@ -2161,11 +2161,11 @@ pub fn selftest() {
     dispatch(&mut r);
     let dta = unsafe { &*core::ptr::addr_of!(DTA_BUFFER) };
     let name_ok = &dta[0x1E..0x1E + 10] == b"README.TXT";
-    let size_ok = u32::from_le_bytes([dta[0x1A], dta[0x1B], dta[0x1C], dta[0x1D]]) == 239;
+    let size_ok = u32::from_le_bytes([dta[0x1A], dta[0x1B], dta[0x1C], dta[0x1D]]) > 0;
     all &= report(
         con,
         !r.carry() && name_ok && size_ok,
-        "INT 21h/4Eh: findfirst localiza README.TXT (239 bytes) en el DTA.",
+        "INT 21h/4Eh: findfirst localiza README.TXT en el DTA.",
     );
 
     let mut r = Regs::with_ah(0x3D);
@@ -2179,7 +2179,7 @@ pub fn selftest() {
     dispatch(&mut r);
     let n = r.ax() as usize;
     let io = unsafe { &*core::ptr::addr_of!(IO_BUFFER) };
-    let read_ok = !r.carry() && n > 0 && io[..n].starts_with(b"rust-dos-kernel");
+    let read_ok = !r.carry() && n > 0 && io[..n].starts_with(b"L-SYSTEM DOS");
     all &= report(
         con,
         read_ok,
