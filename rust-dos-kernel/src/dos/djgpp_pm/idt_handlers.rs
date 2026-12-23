@@ -120,6 +120,17 @@ pub extern "C" fn djgpp_syscall_dispatch(tf: &mut TrapFrame32) {
                     let sel = ((tf.rbx & 0xFFFF) as u16).wrapping_add(0x10);
                     tf.rax = (tf.rax & !0xFFFF) | (sel as u64); set_cf(tf,false);
                 }
+0x0003 => { tf.rax = (tf.rax & !0xFFFF) | 8; set_cf(tf,false); } // selector increment
+                0x0004 | 0x0005 => { set_cf(tf,false); } // lock/unlock selector
+                0x0400 => { // get DPMI version (portado de rust-dos int31.rs)
+                    tf.rax = (tf.rax & !0xFFFF) | 0x005A;      // DPMI 0.90
+                    tf.rbx = (tf.rbx & !0xFFFF) | 0x0003;      // 32-bit apps, paginacion
+                    tf.rcx = (tf.rcx & !0xFF00) | (0x0400 | 0x04); // CL = familia CPU (486)
+                    tf.rdx = (tf.rdx & !0xFFFF) | 0x4048;      // vectores PIC maestro/esclavo
+                    set_cf(tf,false);
+                }
+                0x0602 | 0x0603 | 0x0702 | 0x0703 => { set_cf(tf,false); } // hints de paginacion
+                0x0604 => { tf.rbx = (tf.rbx & !0xFFFF) | 0x1000; tf.rcx = (tf.rcx & !0xFFFF); set_cf(tf,false); } // tamano de pagina
                 0x0006 => { tf.rcx = 0; tf.rdx = 0x10000000; set_cf(tf,false); } // get base
                 0x0007 => { set_cf(tf,false); } // set base
                 0x0008 => { set_cf(tf,false); } // set limit
