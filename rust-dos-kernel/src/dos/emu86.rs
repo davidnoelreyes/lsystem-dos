@@ -102,11 +102,27 @@ impl Cpu8086 {
         // cargar imagen
         let img = unsafe { &mut *core::ptr::addr_of_mut!(CHILD_IMG) };
         let len = match crate::dos::int21::read_file_cwd(&name[..n], img) { Ok(l) if l > 0 => l, _ => { self.ax = 0x0002; self.flags |= 1; return; } };
-        if len >= 2 && matches!(u16::from_le_bytes([img[0], img[1]]), 0x5A4D | 0x4D5A) {
-            // EXE hijo: aun no soportado de forma anidada
-            self.ax = 0x000B; self.flags |= 1; return;
-        }
         let seg: u16 = 0x8000 + (depth as u16) * 0x1000;
+        if len >= 2 && matches!(u16::from_le_bytes([img[0], img[1]]), 0x5A4D | 0x4D5A) {
+            // EXE hijo: cargar en seg+0x10 (PSP en seg) sin tocar la memoria del padre
+            if len > 0xF000 { self.ax = 0x0008; self.flags |= 1; return; }
+            let mut child = match prepare_exe_at(&img[..len], seg.wrapping_add(0x10), false) { Some(c) => c, None => { self.ax = 0x000B; self.flags |= 1; return; } };
+            // cola de comando en el PSP del hijo
+            let base = (seg as usize) << 4;
+            if tail_seg != 0 || tail_off != 0 {
+                let tb = (((tail_seg as usize) << 4) + tail_off as usize) & 0xFFFFF;
+                let tl = mem[tb] as usize;
+                mem[base + 0x80] = tl as u8;
+                for i in 0..tl { mem[base + 0x81 + i] = mem[(tb + 1 + i) & 0xFFFFF]; }
+                mem[base + 0x81 + tl] = 0x0D;
+            }
+            unsafe { DEPTH += 1; }
+            child.run(mem, 2_000_000);
+            unsafe { DEPTH -= 1; }
+            self.ax = 0;
+            self.flags &= !1;
+            return;
+        }
         let base = (seg as usize) << 4;
         for i in 0..0x10000usize { mem[(base + i) & 0xFFFFF] = 0; }
         // PSP
@@ -1270,6 +1286,12 @@ pub fn take_text_screen(out:&mut [u8]) -> usize {
 
 /// Carga y ejecuta una imagen MZ .EXE.
 fn prepare_exe(image: &[u8]) -> Option<Cpu8086> {
+    unsafe { let mem = &mut *core::ptr::addr_of_mut!(EMU_MEM); for b in mem.iter_mut() { *b = 0; } }
+    prepare_exe_at(image, 0x1000, true)
+}
+
+/// Carga un EXE en `load_seg` (PSP en load_seg-0x10) sin borrar toda la memoria.
+fn prepare_exe_at(image: &[u8], load_seg: u16, top: bool) -> Option<Cpu8086> {
     if image.len() < 0x1C { return None; }
     let sig = u16::from_le_bytes([image[0], image[1]]);
     if sig != 0x5A4D && sig != 0x4D5A { return None; }
@@ -1289,14 +1311,12 @@ fn prepare_exe(image: &[u8]) -> Option<Cpu8086> {
     let header_size = header_paras * 16;
     if header_size > file_size { return None; }
 
-    let load_seg: u16 = 0x1000; // segmento de carga fijo dentro de nuestro espacio 64K (simplificado)
     let load_addr = (load_seg as usize) << 4;
     let prog = &image[header_size..file_size];
     if load_addr + prog.len() >= MEM_SIZE { return None; }
 
     unsafe {
         let mem = &mut *core::ptr::addr_of_mut!(EMU_MEM);
-        for b in mem.iter_mut() { *b = 0; }
         mem[load_addr..load_addr+prog.len()].copy_from_slice(prog);
 
         // Reubicaciones
@@ -1319,12 +1339,14 @@ fn prepare_exe(image: &[u8]) -> Option<Cpu8086> {
         mem[psp] = 0xCD; mem[psp+1] = 0x20;
         mem[psp + 0x80] = 0; mem[psp + 0x81] = 0x0D; // cmd tail vacio
         mem[psp + 0x2C] = 0; mem[psp + 0x2D] = 0; // env seg
-        // IVT realista: todos los vectores -> stub IRET en FFFF:0000
-        mem[0xFFFF0] = 0xCF;
-        for v in 0..256usize {
-            mem[v*4]=0; mem[v*4+1]=0; mem[v*4+2]=0xFF; mem[v*4+3]=0xFF;
+        // IVT/BDA solo en la carga de nivel superior (compartidas por procesos)
+        if top {
+            mem[0xFFFF0] = 0xCF;
+            for v in 0..256usize {
+                mem[v*4]=0; mem[v*4+1]=0; mem[v*4+2]=0xFF; mem[v*4+3]=0xFF;
+            }
+            bda_init(mem);
         }
-        bda_init(mem);
         // PSP:0Ah (direccion de terminacion, INT 22h) -> PSP:0 (INT 20h)
         mem[psp + 0x0A] = 0; mem[psp + 0x0B] = 0;
         mem[psp + 0x0C] = psp_seg as u8; mem[psp + 0x0D] = (psp_seg >> 8) as u8;

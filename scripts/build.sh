@@ -34,8 +34,9 @@ ls -l "$KERNEL"
 echo "==> [2/4] Creando imagen FAT${FAT_KIND} de ${FAT_MB} MiB (build/fat.img)"
 # Apps DOS de ejemplo: ensamblar desde fuente real si hay nasm (si no, se usan los .COM ya compilados)
 if command -v nasm >/dev/null 2>&1; then
-    for a in HELLO VERDOS CAT KEYECHO API FCBTEST TMPTEST SYSTEST DISKTEST MOUSETEST FPUTEST PARENT CHILD; do nasm -f bin -o "apps/dos-src/$a.COM" "apps/dos-src/$a.ASM"; done
+    for a in HELLO VERDOS CAT KEYECHO API FCBTEST TMPTEST SYSTEST DISKTEST MOUSETEST FPUTEST PARENT CHILD PARENT2; do nasm -f bin -o "apps/dos-src/$a.COM" "apps/dos-src/$a.ASM"; done
     nasm -f bin -o /tmp/mzdemo.bin apps/dos-src/MZDEMO.ASM && python3 apps/dos-src/make_exe.py /tmp/mzdemo.bin apps/dos-src/MZDEMO.EXE >/dev/null
+    nasm -f bin -o /tmp/child2.bin apps/dos-src/CHILD2.ASM && python3 apps/dos-src/make_exe.py /tmp/child2.bin apps/dos-src/CHILD2.EXE >/dev/null
 fi
 rm -rf build/fat.img build/fat_root
 # Contenido de ejemplo del disco DOS (nombres 8.3 + nombres largos VFAT)
@@ -60,6 +61,8 @@ cp apps/dos-src/MOUSETEST.COM build/fat_root/MOUSETEST.COM
 cp apps/dos-src/FPUTEST.COM build/fat_root/FPUTEST.COM
 cp apps/dos-src/PARENT.COM build/fat_root/PARENT.COM
 cp apps/dos-src/CHILD.COM build/fat_root/CHILD.COM
+cp apps/dos-src/PARENT2.COM build/fat_root/PARENT2.COM
+cp apps/dos-src/CHILD2.EXE build/fat_root/CHILD2.EXE
 cp apps/dos-src/MZDEMO.EXE build/fat_root/MZDEMO.EXE
 printf 'Nombre largo VFAT en la raiz del volumen (para probar el parser LFN).\r\n' > "build/fat_root/Notas de la version 0.1.txt"
 mkdir -p build/fat_root/FDOS
@@ -116,6 +119,8 @@ mcopy -i build/fat.img build/fat_root/MOUSETEST.COM ::/MOUSETEST.COM
 mcopy -i build/fat.img build/fat_root/FPUTEST.COM ::/FPUTEST.COM
 mcopy -i build/fat.img build/fat_root/PARENT.COM ::/PARENT.COM
 mcopy -i build/fat.img build/fat_root/CHILD.COM ::/CHILD.COM
+mcopy -i build/fat.img build/fat_root/PARENT2.COM ::/PARENT2.COM
+mcopy -i build/fat.img build/fat_root/CHILD2.EXE ::/CHILD2.EXE
 mcopy -i build/fat.img build/fat_root/MZDEMO.EXE ::/MZDEMO.EXE
 mcopy -i build/fat.img "build/fat_root/Notas de la version 0.1.txt" "::/Notas de la version 0.1.txt"
 # Programa de prueba externo (si existe)
