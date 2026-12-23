@@ -111,7 +111,93 @@ struct Tss64Long {
     iomap:u16,
 }
 
-pub static mut PM_GDT64: [u64; 8] = [0; 8]; // enough for null, kcode, kdata, ucode32, udata32, tss_low, tss_high
+pub static mut PM_GDT64: [u64; 16] = [0; 16]; // null, kcode, kdata, ucode32, udata32, tss_low, tss_high, ldt
+
+/// LDT de cliente DPMI: 128 descriptores de 8 bytes.
+/// Vive en 0x800000 (identidad de 16 MB): el descriptor LDT solo admite base de 32 bits.
+pub const LDT_ENTRIES: usize = 128;
+const LDT_PHYS: usize = 0x0080_0000;
+static mut LDT_USED: [bool; LDT_ENTRIES] = [false; LDT_ENTRIES];
+
+fn ldt_slot(i: usize) -> *mut u64 { (LDT_PHYS + i * 8) as *mut u64 }
+unsafe fn ldt_read(i: usize) -> u64 { core::ptr::read_volatile(ldt_slot(i)) }
+unsafe fn ldt_write(i: usize, v: u64) { core::ptr::write_volatile(ldt_slot(i), v) }
+
+/// Selector de cliente DPMI para un indice del LDT (RPL 3, TI=1).
+pub fn ldt_selector(index: usize) -> u16 { ((index as u16) << 3) | 7 }
+
+fn ldt_index(sel: u16) -> Option<usize> {
+    if sel & 4 == 0 { return None; }
+    let i = (sel >> 3) as usize;
+    if i < LDT_ENTRIES { Some(i) } else { None }
+}
+
+/// Reserva un descriptor en el LDT con base/limite/access dados.
+pub fn ldt_alloc(base: u32, limit: u32, access: u8, flags: u8) -> Option<u16> {
+    unsafe {
+        for i in 8..LDT_ENTRIES { // 0..7 reservados para el sistema
+            if !LDT_USED[i] {
+                LDT_USED[i] = true;
+                ldt_write(i, make_gdt(base, limit, access, flags));
+                return Some(ldt_selector(i));
+            }
+        }
+    }
+    None
+}
+
+pub fn ldt_free(sel: u16) {
+    if let Some(i) = ldt_index(sel) { unsafe { LDT_USED[i] = false; ldt_write(i, 0); } }
+}
+
+pub fn ldt_base(sel: u16) -> Option<u32> {
+    let i = ldt_index(sel)?;
+    unsafe {
+        if !LDT_USED[i] { return None; }
+        let d = ldt_read(i);
+        Some((((d >> 16) & 0xFFFF) as u32) | ((((d >> 32) & 0xFF) as u32) << 16) | ((((d >> 56) & 0xFF) as u32) << 24))
+    }
+}
+
+pub fn ldt_set_base(sel: u16, base: u32) -> bool {
+    if let Some(i) = ldt_index(sel) { unsafe {
+        if !LDT_USED[i] { return false; }
+        let mut d = ldt_read(i);
+        d = (d & !0x0000_FFFF_0000_0000) | (((base as u64) & 0xFFFF) << 16);
+        d = (d & !0x0000_0000_FF00_0000) | ((((base as u64) >> 16) & 0xFF) << 32);
+        d = (d & !0xFF00_0000_0000_0000) | ((((base as u64) >> 24) & 0xFF) << 56);
+        ldt_write(i, d);
+        return true;
+    } }
+    false
+}
+
+pub fn ldt_set_limit(sel: u16, limit: u32) -> bool {
+    if let Some(i) = ldt_index(sel) { unsafe {
+        if !LDT_USED[i] { return false; }
+        let mut d = ldt_read(i);
+        d = (d & !0x0000_0000_0000_FFFF) | ((limit as u64) & 0xFFFF);
+        d = (d & !0x000F_0000_0000_0000) | ((((limit as u64) >> 16) & 0xF) << 48);
+        ldt_write(i, d);
+        return true;
+    } }
+    false
+}
+
+pub fn ldt_set_access(sel: u16, access: u8) -> bool {
+    if let Some(i) = ldt_index(sel) { unsafe {
+        if !LDT_USED[i] { return false; }
+        let d = ldt_read(i);
+        ldt_write(i, (d & !0x0000_FF00_0000_0000) | ((access as u64) << 40));
+        return true;
+    } }
+    false
+}
+
+pub fn ldt_get(sel: u16) -> Option<u64> {
+    let i = ldt_index(sel)?;
+    unsafe { if LDT_USED[i] { Some(ldt_read(i)) } else { None } }
+}
 pub fn debug_dump_gdt() {
     let mut s = crate::arch::serial::SerialPort::com1();
     unsafe {
@@ -161,6 +247,8 @@ pub unsafe fn load_pm_gdt_tss() {
     let tss_hi: u64 = (tss_base >> 32) & 0xFFFF_FFFF;
     PM_GDT64[5] = tss_lo;
     PM_GDT64[6] = tss_hi;
+    // LDT en 0x38
+    PM_GDT64[8] = make_gdt(LDT_PHYS as u32, (LDT_ENTRIES * 8 - 1) as u32, 0x82, 0x0);
 
     let rsp0 = (core::ptr::addr_of!(PM_R0_STACK) as u64) + (PM_R0_STACK.len() as u64) - 16;
     PM_TSS64.rsp0 = rsp0;
@@ -184,6 +272,8 @@ pub unsafe fn load_pm_gdt_tss() {
         "mov ss, ax",
         "mov ax, 0x28",
         "ltr ax",
+        "mov ax, 0x40",
+        "lldt ax",
         out("rax") _,
         options(preserves_flags)
     );

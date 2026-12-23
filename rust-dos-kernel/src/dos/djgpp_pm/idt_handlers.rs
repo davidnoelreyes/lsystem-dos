@@ -1,5 +1,18 @@
 use core::fmt::Write;
 use crate::arch::serial::SerialPort;
+use super::context::{ldt_alloc, ldt_free, ldt_base, ldt_set_base, ldt_set_limit, ldt_set_access, ldt_get};
+
+/// Cache de selectores para segmentos reales (INT 31h/0002h).
+static mut RM_MAP: [(u16, u16); 32] = [(0, 0); 32];
+fn rm_selector(seg: u16) -> Option<u16> {
+    unsafe {
+        for i in 0..32 { if RM_MAP[i].1 != 0 && RM_MAP[i].0 == seg { return Some(RM_MAP[i].1); } }
+        let sel = ldt_alloc((seg as u32) << 4, 0xFFFF, 0xF2, 0x0)?;
+        for i in 0..32 { if RM_MAP[i].1 == 0 { RM_MAP[i] = (seg, sel); break; } }
+        Some(sel)
+    }
+}
+fn rm_segment(sel: u16) -> u16 { ldt_base(sel).map(|b| (b >> 4) as u16).unwrap_or(0) }
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -114,11 +127,22 @@ pub extern "C" fn djgpp_syscall_dispatch(tf: &mut TrapFrame32) {
     match vec {
         0x31 => {
             match ax {
-                0x0000 => { tf.rax = (tf.rax & !0xFFFF) | 0x0028; set_cf(tf,false); } // allocate LDT descriptor
-                0x0001 => { set_cf(tf,false); } // free selector
+                0x0000 => { // allocate LDT descriptor(s)
+                    let count = core::cmp::max(1, (tf.rcx & 0xFFFF) as usize);
+                    let mut first = 0u16;
+                    let mut okd = true;
+                    for k in 0..count {
+                        match ldt_alloc(0, 0, 0xF2, 0xC) { Some(s) => { if k == 0 { first = s; } } None => { okd = false; break; } }
+                    }
+                    if okd { tf.rax = (tf.rax & !0xFFFF) | first as u64; set_cf(tf,false); }
+                    else { tf.rax = (tf.rax & !0xFFFF) | 0x8011; set_cf(tf,true); }
+                }
+                0x0001 => { ldt_free((tf.rbx & 0xFFFF) as u16); set_cf(tf,false); } // free selector
                 0x0002 => { // seg->descriptor (real mode seg)
-                    let sel = ((tf.rbx & 0xFFFF) as u16).wrapping_add(0x10);
-                    tf.rax = (tf.rax & !0xFFFF) | (sel as u64); set_cf(tf,false);
+                    match rm_selector((tf.rbx & 0xFFFF) as u16) {
+                        Some(sel) => { tf.rax = (tf.rax & !0xFFFF) | sel as u64; set_cf(tf,false); }
+                        None => { tf.rax = (tf.rax & !0xFFFF) | 0x8011; set_cf(tf,true); }
+                    }
                 }
 0x0003 => { tf.rax = (tf.rax & !0xFFFF) | 8; set_cf(tf,false); } // selector increment
                 0x0004 | 0x0005 => { set_cf(tf,false); } // lock/unlock selector
@@ -131,15 +155,81 @@ pub extern "C" fn djgpp_syscall_dispatch(tf: &mut TrapFrame32) {
                 }
                 0x0602 | 0x0603 | 0x0702 | 0x0703 => { set_cf(tf,false); } // hints de paginacion
                 0x0604 => { tf.rbx = (tf.rbx & !0xFFFF) | 0x1000; tf.rcx = (tf.rcx & !0xFFFF); set_cf(tf,false); } // tamano de pagina
-                0x0006 => { tf.rcx = 0; tf.rdx = 0x10000000; set_cf(tf,false); } // get base
-                0x0007 => { set_cf(tf,false); } // set base
-                0x0008 => { set_cf(tf,false); } // set limit
-                0x0009 => { set_cf(tf,false); } // set access rights
+                0x0006 => { // get base -> CX:DX
+                    let sel = (tf.rbx & 0xFFFF) as u16;
+                    let base = match sel { 0x18|0x1B|0x20|0x23 => 0u32, _ => ldt_base(sel).unwrap_or(0) };
+                    tf.rcx = (tf.rcx & !0xFFFF) | ((base >> 16) as u64);
+                    tf.rdx = (tf.rdx & !0xFFFF) | ((base & 0xFFFF) as u64);
+                    set_cf(tf,false);
+                }
+                0x0007 => { // set base CX:DX
+                    let base = (((tf.rcx & 0xFFFF) as u32) << 16) | ((tf.rdx & 0xFFFF) as u32);
+                    let okd = ldt_set_base((tf.rbx & 0xFFFF) as u16, base);
+                    set_cf(tf, !okd);
+                }
+                0x0008 => { // set limit CX:DX
+                    let lim = (((tf.rcx & 0xFFFF) as u32) << 16) | ((tf.rdx & 0xFFFF) as u32);
+                    let okd = ldt_set_limit((tf.rbx & 0xFFFF) as u16, lim);
+                    set_cf(tf, !okd);
+                }
+                0x0009 => { // set access rights (CL)
+                    let okd = ldt_set_access((tf.rbx & 0xFFFF) as u16, (tf.rcx & 0xFF) as u8);
+                    set_cf(tf, !okd);
+                }
                 0x000A => { // create alias descriptor
                     let src = (tf.rbx & 0xFFFF) as u16;
-                    let alias = if src == 0 || src == 0x1B { 0x23u16 } else { src | 0x08 };
-                    tf.rax = (tf.rax & !0xFFFF) | (alias as u64); set_cf(tf,false);
+                    match ldt_get(src) {
+                        Some(mut d) => {
+                            // copiar descriptor en una entrada nueva
+                            let base = ldt_base(src).unwrap_or(0);
+                            let sel2 = ldt_alloc(base, 0xFFFF, ((d >> 40) & 0xFF) as u8, 0xC);
+                            match sel2 { Some(s2) => { tf.rax = (tf.rax & !0xFFFF) | s2 as u64; set_cf(tf,false); } None => { tf.rax = (tf.rax & !0xFFFF) | 0x8011; set_cf(tf,true); } }
+                            d = 0; let _ = d;
+                        }
+                        None => { // alias del bloque de sistema: devolver un selector LDT equivalente
+                            let sel2 = ldt_alloc(0, 0xFFFFF, 0xF2, 0xC);
+                            match sel2 { Some(s2) => { tf.rax = (tf.rax & !0xFFFF) | s2 as u64; set_cf(tf,false); } None => { tf.rax = (tf.rax & !0xFFFF) | 0x8011; set_cf(tf,true); } }
+                        }
+                    }
                 }
+                0x0100 => { // allocate DOS memory: BX paras -> AX seg, DX selector
+                    let paras = (tf.rbx & 0xFFFF) as u16;
+                    match crate::dos::int21::dpmi_alloc_dos(paras) {
+                        Some(seg) => {
+                            match rm_selector(seg) {
+                                Some(sel) => {
+                                    let _ = ldt_set_limit(sel, ((paras as u32) << 4).saturating_sub(1));
+                                    tf.rax = (tf.rax & !0xFFFF) | seg as u64;
+                                    tf.rdx = (tf.rdx & !0xFFFF) | sel as u64;
+                                    set_cf(tf,false);
+                                }
+                                None => { crate::dos::int21::dpmi_free_dos(seg); tf.rax = (tf.rax & !0xFFFF) | 0x0008; set_cf(tf,true); }
+                            }
+                        }
+                        None => { tf.rax = (tf.rax & !0xFFFF) | 0x0008; set_cf(tf,true); } // memoria insuficiente
+                    }
+                }
+                0x0101 => { // free DOS memory block (DX selector)
+                    let sel = (tf.rdx & 0xFFFF) as u16;
+                    let seg = rm_segment(sel);
+                    let okd = crate::dos::int21::dpmi_free_dos(seg);
+                    ldt_free(sel);
+                    set_cf(tf, !okd);
+                }
+                0x0102 => { // resize DOS memory block (BX selector, CX paras)
+                    let sel = (tf.rbx & 0xFFFF) as u16;
+                    let seg = rm_segment(sel);
+                    let paras = (tf.rcx & 0xFFFF) as u16;
+                    let okd = crate::dos::int21::dpmi_resize_dos(seg, paras);
+                    if okd { let _ = ldt_set_limit(sel, ((paras as u32) << 4).saturating_sub(1)); }
+                    set_cf(tf, !okd);
+                }
+                0x0200 => { // selector -> real-mode segment
+                    let sel = (tf.rbx & 0xFFFF) as u16;
+                    tf.rax = (tf.rax & !0xFFFF) | rm_segment(sel) as u64;
+                    set_cf(tf,false);
+                }
+                0x0600 | 0x0601 => { set_cf(tf,false); } // lock/unlock linear region
                 0x0204 => { set_cf(tf,false); } // get pm exception handler
                 0x0205 => { set_cf(tf,false); } // set pm exception handler
                 0x0300 => { // simulate RM interrupt via simple stub: just clear CF

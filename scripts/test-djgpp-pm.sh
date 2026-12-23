@@ -79,6 +79,10 @@ for marker in "HITO 2 COMPLETADO" "HITO 3 escritorio grafico activo"; do
   fi
 done
 
+if grep -Fq "CPU exception" "$LOG"; then
+  echo "[warn] excepcion de CPU en Ring3 (el trampolin entra en mitad del stub CWSDPMI):"
+  grep "CPU exception" "$LOG" | tail -1
+fi
 if grep -Fq "[DJGPP]" "$LOG"; then
   echo "[ok] traza DJGPP detectada"
   grep "\[DJGPP\]\|INT 31h\|AX=0501\|AX=0503\|AX=0800" "$LOG" | tail -20

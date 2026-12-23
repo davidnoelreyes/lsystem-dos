@@ -1133,6 +1133,14 @@ fn find_next_entry(state: &mut DosState) -> DosResult<DirEntry> {
 /// Acceso a sectores crudos del disco (servicios INT 13h del emulador).
 pub fn disk_total_sectors() -> u32 { unsafe { fat().bpb().total_sectors } }
 
+/// Memoria DOS para DPMI (INT 31h/0100h): devuelve el segmento real.
+pub fn dpmi_alloc_dos(paras: u16) -> Option<u16> {
+    let s = unsafe { state() };
+    s.mcb.alloc(paras, s.psp_seg)
+}
+pub fn dpmi_free_dos(seg: u16) -> bool { unsafe { state().mcb.free(seg) } }
+pub fn dpmi_resize_dos(seg: u16, paras: u16) -> bool { unsafe { state().mcb.resize(seg, paras) } }
+
 pub fn read_disk_raw(lba: u64, buf: &mut [u8; 512]) -> Result<(), u16> {
     unsafe { fat() }.device_mut().read_sector(lba, buf).map_err(|_| ERR_ACCESS)
 }
