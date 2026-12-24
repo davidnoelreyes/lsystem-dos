@@ -88,6 +88,13 @@ pub fn ensure_nic() {
     }
 }
 
+/// Fuerza renovación DHCP (para el popup de red).
+pub fn renew_dhcp() {
+    let mut s = crate::arch::serial::SerialPort::com1();
+    let _ = writeln!(s, "[NET] Renovando DHCP...");
+    super::selftest::run_e1000_dhcp_test();
+}
+
 /// Descarga catalog.json del servidor del Store.
 pub fn fetch_catalog(out: &mut [u8]) -> Option<usize> {
     ensure_nic();

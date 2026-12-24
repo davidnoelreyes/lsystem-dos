@@ -26,6 +26,7 @@ static mut WINS: [Win; 6] = [
 ];
 static mut Z: [usize; 6] = [1,2,3,4,5,0]; // back->front (Terminal al frente)
 static mut START_OPEN: bool = false;
+static mut NET_POPUP_OPEN: bool = false;
 static mut DRAG: Option<(usize,i32,i32)> = None;
 static mut RESIZE: Option<usize> = None;
 static mut MINIMIZED: [bool;6] = [false;6];
@@ -559,6 +560,90 @@ fn webamp_action(st:&mut WebampState, action:&str){
     }
 }
 fn webamp_tick(st:&mut WebampState){ if st.playing { st.pos = st.pos.saturating_add(1); if st.pos>=100 { st.pos=0; st.idx=(st.idx+1)%st.tracks.len().max(1); crate::drivers::speaker::beep(440 + (st.idx as u32)*110); } } }
+fn net_icon_rect(sw:i32, sh:i32) -> (i32,i32,i32,i32) {
+    let tray_x = sw - 150;
+    let tray_y = sh - 36;
+    (tray_x + 4, tray_y + 4, 24, 24)
+}
+
+unsafe fn draw_net_icon(buf:&mut OzoneBuffer, x:i32, y:i32, connected: bool) {
+    // icono estilo Windows: dos pantallas/monitores superpuestos
+    let c_frame = if connected { rgb(0x20,0x60,0xA0) } else { rgb(0x80,0x80,0x80) };
+    let c_screen = if connected { rgb(0x80,0xD0,0xF8) } else { rgb(0xC8,0xC8,0xC8) };
+    // monitor trasero
+    grfx2::rectfill(buf, x+6, y+1, 9, 7, c_screen);
+    grfx2::rect(buf, x+6, y+1, 9, 7, c_frame);
+    // monitor delantero
+    grfx2::rectfill(buf, x+1, y+6, 9, 7, c_screen);
+    grfx2::rect(buf, x+1, y+6, 9, 7, c_frame);
+    // base
+    grfx2::rectfill(buf, x+3, y+13, 5, 2, c_frame);
+    // indicador de estado
+    let dot = if connected { rgb(0x20,0xC0,0x40) } else { rgb(0xD0,0x40,0x30) };
+    grfx2::rectfill(buf, x+12, y+10, 4, 4, dot);
+}
+
+unsafe fn draw_net_popup(buf:&mut OzoneBuffer) {
+    let w = 320i32;
+    let h = 190i32;
+    let x = buf.width - w - 8;
+    let y = buf.height - 40 - h - 6;
+    // fondo
+    grfx2::rectfill_alpha(buf, x, y, w, h, rgb(0xF4,0xF6,0xFA), 245);
+    grfx2::rect3d(buf, x, y, w, h, rgb(0xFF,0xFF,0xFF), rgb(0x60,0x60,0x60));
+    // titulo
+    grfx2::rectfill(buf, x+1, y+1, w-2, 24, rgb(0x00,0x60,0xA8));
+    draw_text_ascii(buf, x+8, y+6, "Conexiones de red", rgb(0xFF,0xFF,0xFF));
+    // contenido
+    let ip = crate::net::pktdrv::active_ip();
+    let (status, status_col) = if ip.is_some() { ("Conectado", rgb(0x20,0xA0,0x40)) } else { ("Sin conexion", rgb(0xC0,0x40,0x30)) };
+    draw_text_ascii(buf, x+12, y+36, "Estado:", rgb(0x40,0x40,0x40));
+    draw_text_ascii(buf, x+90, y+36, status, status_col);
+
+    let ipstr = if let Some(ip)=ip { alloc::format!("{}.{}.{}.{}", ip[0],ip[1],ip[2],ip[3]) } else { String::from("--") };
+    let mac = crate::net::pktdrv::PKT.mac;
+    let macstr = alloc::format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+    draw_text_ascii(buf, x+12, y+56, "IP:", rgb(0x40,0x40,0x40));
+    draw_text_ascii(buf, x+90, y+56, &ipstr, rgb(0x20,0x20,0x20));
+    draw_text_ascii(buf, x+12, y+74, "MAC:", rgb(0x40,0x40,0x40));
+    draw_text_ascii(buf, x+90, y+74, &macstr, rgb(0x20,0x20,0x20));
+    draw_text_ascii(buf, x+12, y+92, "Gateway:", rgb(0x40,0x40,0x40));
+    draw_text_ascii(buf, x+90, y+92, "10.0.2.2", rgb(0x20,0x20,0x20));
+    draw_text_ascii(buf, x+12, y+110, "Modo:", rgb(0x40,0x40,0x40));
+    draw_text_ascii(buf, x+90, y+110, "DHCP", rgb(0x20,0x20,0x20));
+
+    // boton renovar
+    let bx = x+12; let by = y+h-38; let bw=120i32; let bh=24i32;
+    grfx2::rectfill(buf, bx, by, bw, bh, rgb(0x00,0x78,0xD4));
+    grfx2::rect3d(buf, bx, by, bw, bh, rgb(0xFF,0xFF,0xFF), rgb(0x40,0x40,0x40));
+    draw_text_ascii(buf, bx+10, by+6, "Renovar DHCP", rgb(0xFF,0xFF,0xFF));
+
+    // boton cerrar
+    let cx = x+w-90; let cy = y+h-38;
+    grfx2::rectfill(buf, cx, cy, 78, 24, rgb(0xD0,0xD4,0xD8));
+    grfx2::rect3d(buf, cx, cy, 78, 24, rgb(0xFF,0xFF,0xFF), rgb(0x80,0x80,0x80));
+    draw_text_ascii(buf, cx+14, cy+6, "Cerrar", rgb(0x20,0x20,0x20));
+}
+
+fn net_popup_renew_rect(sw:i32, sh:i32) -> (i32,i32,i32,i32) {
+    let w = 320i32; let h = 190i32;
+    let x = sw - w - 8;
+    let y = sh - 40 - h - 6;
+    (x+12, y+h-38, 120, 24)
+}
+fn net_popup_close_rect(sw:i32, sh:i32) -> (i32,i32,i32,i32) {
+    let w = 320i32; let h = 190i32;
+    let x = sw - w - 8;
+    let y = sh - 40 - h - 6;
+    (x+w-90, y+h-38, 78, 24)
+}
+fn net_popup_rect(sw:i32, sh:i32) -> (i32,i32,i32,i32) {
+    let w = 320i32; let h = 190i32;
+    let x = sw - w - 8;
+    let y = sh - 40 - h - 6;
+    (x, y, w, h)
+}
+
 unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&EditorState, hermes:&HermesState, webamp:&WebampState) {
     let theme = ozd::DesktopTheme::ozone_phoenix();
     ozd::draw_wallpaper(buf, &theme);
@@ -588,22 +673,25 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
             tx += 116;
         }
     }
-    { // reloj en la barra de tareas
+    { // Systray estilo Windows: área hundida a la derecha + icono de red + reloj
+        let tray_x = buf.width - 150;
+        let tray_y = buf.height - 36;
+        let tray_w = 144;
+        let tray_h = 32;
+        // fondo hundido del systray
+        grfx2::rectfill(buf, tray_x, tray_y, tray_w, tray_h, rgb(0xB8, 0xC4, 0xCC));
+        grfx2::rect3d(buf, tray_x, tray_y, tray_w, tray_h, rgb(0x80,0x80,0x80), rgb(0xF0,0xF0,0xF0));
+
+        // icono de red (clickable) - 16x16 dibujado manualmente estilo Windows
+        let nx = tray_x + 8;
+        let ny = tray_y + 8;
+        draw_net_icon(buf, nx, ny, unsafe { crate::net::pktdrv::active_ip().is_some() });
+
+        // reloj limpio, alineado a la derecha dentro del tray
         let r = crate::drivers::rtc::read();
         let hh = ((r.hour as i32 + unsafe { TZ_OFF }) % 24 + 24) % 24;
-        draw_text_ascii(buf, buf.width-64, buf.height-30, &format!("{:02}:{:02}", hh, r.minute), rgb(0xFF,0xFF,0xFF));
-    }
-    { // tray de red (IP DHCP) junto al reloj: ícono de red (Internet) + IP
-        // IP asignada por DHCP (activo) o por defecto
-        let ip = unsafe { crate::net::pktdrv::active_ip() }.unwrap_or([10,0,2,15u8]);
-        let ipstr: alloc::string::String = alloc::format!("{}.{}.{}.{}", ip[0],ip[1],ip[2],ip[3]);
-        // Posición: al final de la barra de tareas, justo antes del reloj
-        // El reloj se dibuja en buf.width-64; el tray de red queda a la izquierda
-        let bx = buf.width - 48; let by = buf.height - 26;
-        // Dibujar el ícono usando draw_app_icon_sz con categoría Internet (índice 3)
-        unsafe { draw_app_icon_sz(buf, bx, by, "NET", 16, 3); }
-        // Texto con la IP a la derecha del ícono
-        draw_text_ascii(buf, bx + 18, by + 2, &ipstr, rgb(0xFF,0xFF,0xFF));
+        let time_s = alloc::format!("{:02}:{:02}", hh, r.minute);
+        draw_text_ascii(buf, tray_x + 88, tray_y + 10, &time_s, rgb(0x20,0x20,0x20));
     }
 
     for zi in 0..6 {
@@ -772,10 +860,14 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
                 draw_text_ascii(buf, c.x+10, c.y+106, &format!("Raton: x={} y={} botones={}", ms.x, ms.y, ms.buttons), fg);
                 // sonido
                 draw_text_ascii(buf, c.x+10, c.y+128, &format!("Sonido: {}", crate::audio::detected()), fg);
+                // red
+                let ip = crate::net::pktdrv::active_ip();
+                let ipstr = if let Some(ip)=ip { alloc::format!("{}.{}.{}.{}", ip[0],ip[1],ip[2],ip[3]) } else { String::from("sin DHCP") };
+                draw_text_ascii(buf, c.x+10, c.y+150, &format!("Red: IP={}  (click icono red en barra)", ipstr), fg);
                 // hardware
-                draw_text_ascii(buf, c.x+10, c.y+152, "Hardware (PCI):", accent);
+                draw_text_ascii(buf, c.x+10, c.y+168, "Hardware (PCI):", accent);
                 for (i,l) in hw_list().iter().enumerate() {
-                    draw_text_ascii(buf, c.x+18, c.y+170+(i as i32)*14, l, fg);
+                    draw_text_ascii(buf, c.x+18, c.y+186+(i as i32)*14, l, fg);
                 }
                 // desinstalar
                 draw_text_ascii(buf, c.x+10, c.y+306, "Apps del Store (X = desinstalar):", accent);
@@ -791,6 +883,9 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
             App::Webamp => { draw_webamp(buf, c, webamp); }
         }
     }
+
+    // popup de red (systray)
+    if unsafe { NET_POPUP_OPEN } { draw_net_popup(buf); }
 
     // start menu (organizado por categorias)
     if START_OPEN {
@@ -1019,7 +1114,29 @@ pub fn run(fb: &mut Framebuffer) -> ! {
             if clicked {
                 let (mx,my)=(unsafe{CUR_X},unsafe{CUR_Y});
                 let (w,h)=(fb.width() as i32, fb.height() as i32);
-                if my>=h-32 && my<=h-8 && mx>=104 && mx<w-180 {
+                let (nx,ny,nw,nh) = net_icon_rect(w,h);
+                let on_net_icon = mx>=nx && mx<nx+nw && my>=ny && my<ny+nh;
+                if on_net_icon {
+                    unsafe { NET_POPUP_OPEN = !NET_POPUP_OPEN; START_OPEN=false; }
+                    need_redraw=true;
+                } else if unsafe { NET_POPUP_OPEN } {
+                    let (px,py,pw,ph) = net_popup_rect(w,h);
+                    let (rx,ry,rw,rh) = net_popup_renew_rect(w,h);
+                    let (cx2,cy2,cw2,ch2) = net_popup_close_rect(w,h);
+                    if mx>=rx && mx<rx+rw && my>=ry && my<ry+rh {
+                        // Renovar DHCP (bloquea brevemente)
+                        crate::net::store_selftest::renew_dhcp();
+                        need_redraw=true;
+                    } else if mx>=cx2 && mx<cx2+cw2 && my>=cy2 && my<cy2+ch2 {
+                        unsafe { NET_POPUP_OPEN = false; }
+                        need_redraw=true;
+                    } else if mx>=px && mx<px+pw && my>=py && my<py+ph {
+                        need_redraw=true;
+                    } else {
+                        unsafe { NET_POPUP_OPEN = false; }
+                        need_redraw=true;
+                    }
+                } else if my>=h-32 && my<=h-8 && mx>=104 && mx<w-180 {
                     // boton de ventana en la barra de tareas
                     let k=((mx-104)/116) as usize;
                     let mut idxs=[0usize;6]; let mut n=0usize;
