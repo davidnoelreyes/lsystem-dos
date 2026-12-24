@@ -35,7 +35,7 @@ static mut THEME_FG: u32 = 0xFF202020;
 static mut STORE_PROGRESS: u32 = 0;
 static mut SHELL_ENV: Option<crate::dos::freecom::env::Env> = None;
 
-struct StoreItem { id: String, name: String, version: String, url: String, category: String }
+struct StoreItem { id: String, name: String, version: String, url: String, category: String, icon_url: String }
 static mut STORE_ITEMS: Option<Vec<StoreItem>> = None;
 static mut STORE_SEL: usize = 0;
 static mut STORE_FILTER: usize = 0; // 0 = Todo, 1..5 = START_CATS[i-1]
@@ -83,7 +83,8 @@ fn store_parse(body: &str, origen: &str) {
         let version = store_field(chunk, "\"version\": \"");
         let url = store_field(chunk, "\"download_url\": \"");
         let category = store_field(chunk, "\"category\": \"");
-        items.push(StoreItem { id, name, version, url, category });
+        let icon = store_field(chunk, "\"icon_url\": \"");
+        items.push(StoreItem { id, name, version, url, category, icon_url: icon });
     }
     unsafe { STORE_MSG = Some(format!("Catalogo {}: {} paquetes", origen, items.len())); STORE_ITEMS = Some(items); }
 }
@@ -249,16 +250,29 @@ fn app_color(name:&str)->u32{
     pal[(h as usize)%pal.len()]
 }
 
-unsafe fn draw_app_icon_sz(buf:&mut OzoneBuffer, x:i32, y:i32, label:&str, size:i32){
-    let col=app_color(label);
+/// Colores por categoría para los iconos de la Store (valores u32 ARGB)
+const STORE_CAT_COLORS: [u32; 6] = [
+    0xFF6A8ACC, // Juegos - azul
+    0xFF8ACC6A, // Aplicaciones - verde
+    0xFFA000,   // Herramientas - naranja
+    0xFF7A9ACC, // Internet - azul claro
+    0xFFF0CCA0, // Multimedia - rosa/naranja
+    0xFFCC8A6A, // default/otro - café
+];
+
+unsafe fn draw_app_icon_sz(buf:&mut OzoneBuffer, x:i32, y:i32, label:&str, size:i32, _cat_idx: u8){
+    // Fondo con color por categoría
+    let cat = _cat_idx % 6;
+    let col = STORE_CAT_COLORS[cat as usize];
     grfx2::rectfill(buf, x, y, size, size, col);
     grfx2::rect(buf, x, y, size, size, rgb(0xFF,0xFF,0xFF));
+    // Letra inicial sobre el icono
     let ch=label.as_bytes().first().copied().unwrap_or(b'?').to_ascii_uppercase();
     let base=(ch as usize)*16;
     let ox = x + (size-8)/2; let oy = y + (size-16)/2;
     for ry in 0..16usize { let row=crate::font::FONT_DATA[base+ry]; for rx in 0..8 { if (row>>(7-rx))&1==1 { grfx2::put_pixel(buf, ox+rx as i32, oy+ry as i32, rgb(0xFF,0xFF,0xFF)); } } }
 }
-unsafe fn draw_app_icon(buf:&mut OzoneBuffer, x:i32, y:i32, label:&str){ draw_app_icon_sz(buf, x, y, label, 34); }
+unsafe fn draw_app_icon(buf:&mut OzoneBuffer, x:i32, y:i32, label:&str){ draw_app_icon_sz(buf, x, y, label, 34, 0); }
 
 /// Carga los accesos directos de C:\DESKTOP\*.LNK (formato NAME|TARGET).
 fn shortcuts_load(){
@@ -586,7 +600,16 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
         if !w.visible { continue; }
         let focused = i==top_win();
         ozw::draw_window_frame(buf, &w.g, title(w.app), focused);
-        unsafe { draw_app_icon_sz(buf, w.g.x+8, w.g.y+7, title(w.app), 16); }
+        // Ícono por categoría de la ventana
+            let app_cat = match w.app {
+                App::Store => 0,
+                App::Explorer => 1,
+                App::Config => 2,
+                App::Hermes => 3,
+                App::Webamp => 4,
+                _ => 5,
+            };
+            unsafe { draw_app_icon_sz(buf, w.g.x+8, w.g.y+7, title(w.app), 16, app_cat); }
         draw_text_ascii(buf, w.g.x+30, w.g.y+7, title(w.app), rgb(0xFF,0xFF,0xFF));
         { let cb=w.g.close_rect(); draw_text_ascii(buf, cb.x+7, cb.y+2, "X", rgb(0xFF,0xFF,0xFF));
           let mb=w.g.max_rect(); draw_text_ascii(buf, mb.x+7, mb.y+2, "[]", rgb(0x30,0x30,0x30));
@@ -678,7 +701,16 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
                         grfx2::rectfill(buf, c.x + 6, ry, c.w - 12, 28, rgb(0xDC,0xE8,0xF8));
                         grfx2::rect(buf, c.x + 6, ry, c.w - 12, 28, accent);
                     }
-                    unsafe { draw_app_icon_sz(buf, c.x + 10, ry + 2, &it.name, 24); }
+                    // Ícono por categoría (usar colores STORE_CAT_COLORS)
+            let cat_idx = match it.category.as_str() {
+                "Juegos" => 0,
+                "Aplicaciones" => 1,
+                "Herramientas" => 2,
+                "Internet" => 3,
+                "Multimedia" => 4,
+                _ => 5,
+            };
+            unsafe { draw_app_icon_sz(buf, c.x + 10, ry + 2, &it.name, 24, cat_idx); }
                     draw_text_ascii(buf, c.x + 42, ry + 6, &it.name, fg);
                     draw_text_ascii(buf, c.x + 250, ry + 6, &format!("v{}  [{}]  {}", it.version, it.id, it.category), rgb(0x60,0x60,0x60));
                 }

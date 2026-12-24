@@ -7,6 +7,7 @@ import re
 import ssl
 import threading
 import webbrowser
+from collections import defaultdict
 from functools import partial
 from pathlib import Path
 
@@ -24,7 +25,6 @@ class StoreHandler(http.server.SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Access-Control-Allow-Origin", "*")
-        # Evita que el cliente guarde en caché el catálogo actualizado por el empaquetador
         if self.path.split("?")[0].endswith(".json"):
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
         else:
@@ -32,12 +32,10 @@ class StoreHandler(http.server.SimpleHTTPRequestHandler):
         super().end_headers()
 
     def list_directory(self, path):
-        # Bloquea la exposición de carpetas como /packages/ o /icons/
         self.send_error(403, "Directory listing disabled")
         return None
 
     def send_head(self):
-        # Soporte real para HTTP 206 Partial Content (útil para descargas reanudables en DOS)
         range_header = self.headers.get("Range")
         if not range_header:
             return super().send_head()
@@ -114,6 +112,23 @@ def format_size(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.2f} MB"
 
 
+def normalize_category(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return "Sin categoría"
+    mapping = {
+        "games": "Juegos",
+        "juegos": "Juegos",
+        "apps": "Aplicaciones",
+        "aplicaciones": "Aplicaciones",
+        "tools": "Herramientas",
+        "herramientas": "Herramientas",
+        "internet": "Internet",
+        "multimedia": "Multimedia",
+    }
+    return mapping.get(val.lower(), val.capitalize())
+
+
 def launch_gui(args):
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
@@ -122,8 +137,8 @@ def launch_gui(args):
         def __init__(self):
             super().__init__()
             self.title("L-SYSTEM DOS Store — Servidor y Vista Previa")
-            self.geometry("760x620")
-            self.minsize(680, 520)
+            self.geometry("780x650")
+            self.minsize(700, 540)
             self.configure(padx=12, pady=12)
 
             self.httpd = None
@@ -138,6 +153,7 @@ def launch_gui(args):
                 "cert": tk.StringVar(value=args.cert),
                 "key": tk.StringVar(value=args.key),
                 "filter_cat": tk.StringVar(value="Todas"),
+                "group_by_cat": tk.BooleanVar(value=True),
             }
 
             self._build_ui()
@@ -180,15 +196,32 @@ def launch_gui(args):
             bar = ttk.Frame(prev_frame)
             bar.pack(fill="x", pady=(0, 6))
 
-            ttk.Label(bar, text="Categoría:").pack(side="left")
-            self.cat_combo = ttk.Combobox(bar, textvariable=self.vars["filter_cat"], state="readonly", width=18, values=["Todas"])
+            ttk.Label(bar, text="Filtrar categoría:").pack(side="left")
+            self.cat_combo = ttk.Combobox(
+                bar,
+                textvariable=self.vars["filter_cat"],
+                state="readonly",
+                width=18,
+                values=["Todas"],
+            )
             self.cat_combo.pack(side="left", padx=(4, 10))
-            self.cat_combo.bind("<<ComboboxSelected>>", lambda _e: self.refresh_catalog_preview())
+            self.cat_combo.bind("<<ComboboxSelected>>", self._on_category_change)
+
+            ttk.Checkbutton(
+                bar,
+                text="Agrupar por categoría",
+                variable=self.vars["group_by_cat"],
+                command=self.refresh_catalog_preview,
+            ).pack(side="left", padx=(0, 10))
 
             self.summary_lbl = ttk.Label(bar, text="0 paquetes")
             self.summary_lbl.pack(side="left")
 
-            ttk.Button(bar, text="↻ Actualizar vista previa", command=self.refresh_catalog_preview).pack(side="right")
+            ttk.Button(bar, text="↻ Actualizar", command=self.refresh_catalog_preview).pack(side="right")
+
+            # Barra de pestañas rápidas de categorías
+            self.cat_tabs_frame = ttk.Frame(prev_frame)
+            self.cat_tabs_frame.pack(fill="x", pady=(0, 6))
 
             # Contenedor con scroll para tarjetas de apps
             canvas_wrap = ttk.Frame(prev_frame)
@@ -196,7 +229,7 @@ def launch_gui(args):
 
             self.canvas = tk.Canvas(canvas_wrap, bg="#1b1f24", highlightthickness=1, highlightbackground="#333333")
             scrollbar = ttk.Scrollbar(canvas_wrap, orient="vertical", command=self.canvas.yview)
-            self.cards_frame = ttk.Frame(self.canvas)
+            self.cards_frame = tk.Frame(self.canvas, bg="#1b1f24")
 
             self.cards_frame.bind(
                 "<Configure>",
@@ -209,7 +242,6 @@ def launch_gui(args):
             self.canvas.pack(side="left", fill="both", expand=True)
             scrollbar.pack(side="right", fill="y")
 
-            # Soporte rueda del ratón
             self.canvas.bind_all("<MouseWheel>", lambda e: self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
             self.canvas.bind_all("<Button-4>", lambda _e: self.canvas.yview_scroll(-1, "units"))
             self.canvas.bind_all("<Button-5>", lambda _e: self.canvas.yview_scroll(1, "units"))
@@ -220,6 +252,15 @@ def launch_gui(args):
 
             self.log_box = tk.Text(log_frame, height=5, state="disabled", bg="#141414", fg="#cccccc", font=("Monospace", 9))
             self.log_box.pack(fill="x")
+
+        def _on_category_change(self, _event=None):
+            self.canvas.yview_moveto(0)
+            self.refresh_catalog_preview()
+
+        def _select_category(self, cat_name: str):
+            self.vars["filter_cat"].set(cat_name)
+            self.canvas.yview_moveto(0)
+            self.refresh_catalog_preview()
 
         def _on_canvas_resize(self, event):
             self.canvas.itemconfig(self.canvas_window, width=event.width)
@@ -298,8 +339,89 @@ def launch_gui(args):
             img.put("#58a6ff", to=(46, 1, 47, 47))
             return img
 
+        def _render_package_card(self, parent, serve_dir: Path, pkg: dict, cat_display: str):
+            card = tk.Frame(parent, bg="#252a32", bd=1, relief="solid", padx=10, pady=8)
+            card.pack(fill="x", padx=8, pady=4)
+
+            icon_rel = pkg.get("icon_url", "").lstrip("/")
+            icon_path = serve_dir / icon_rel if icon_rel else None
+            photo = None
+            icon_status = "Sin icono"
+
+            if icon_path and icon_path.is_file():
+                try:
+                    photo = tk.PhotoImage(file=str(icon_path))
+                    icon_status = f"Icono OK ({photo.width()}x{photo.height()})"
+                except Exception:
+                    photo = None
+                    icon_status = "Error al leer PNG"
+
+            if photo is None:
+                photo = self._make_fallback_icon()
+
+            self.icon_refs.append(photo)
+
+            icon_lbl = tk.Label(card, image=photo, bg="#14171c", width=52, height=52, relief="groove")
+            icon_lbl.pack(side="left", padx=(0, 12))
+
+            info = tk.Frame(card, bg="#252a32")
+            info.pack(side="left", fill="both", expand=True)
+
+            title_row = tk.Frame(info, bg="#252a32")
+            title_row.pack(fill="x")
+
+            name = pkg.get("name", pkg.get("id", "Sin nombre"))
+            ver = pkg.get("version", "?")
+            arch = pkg.get("arch", "-")
+
+            tk.Label(
+                title_row,
+                text=f"{name}  v{ver}",
+                bg="#252a32",
+                fg="#ffffff",
+                font=("Sans", 10, "bold"),
+            ).pack(side="left")
+
+            tk.Label(
+                title_row,
+                text=f"[{cat_display} · {arch}]",
+                bg="#252a32",
+                fg="#58a6ff",
+                font=("Sans", 9, "bold"),
+            ).pack(side="right")
+
+            exe = pkg.get("executable", "")
+            install_dir = pkg.get("install_dir", "")
+            args_txt = f" {pkg['args']}" if pkg.get("args") else ""
+            tk.Label(
+                info,
+                text=f"ID: {pkg.get('id', '')}  |  Destino: {install_dir}\\{exe}{args_txt}",
+                bg="#252a32",
+                fg="#c9d1d9",
+                font=("Monospace", 8),
+                anchor="w",
+            ).pack(fill="x", pady=(2, 0))
+
+            dl_rel = pkg.get("download_url", "").lstrip("/")
+            zip_path = serve_dir / dl_rel if dl_rel else None
+            zip_ok = bool(zip_path and zip_path.is_file())
+            size_str = format_size(pkg.get("size_bytes", 0))
+            zip_status = f"ZIP OK ({size_str})" if zip_ok else "ZIP FALTANTE"
+            zip_color = "#3fb950" if zip_ok else "#f85149"
+
+            tk.Label(
+                info,
+                text=f"{zip_status}  ·  {icon_status}",
+                bg="#252a32",
+                fg=zip_color,
+                font=("Sans", 8, "bold"),
+                anchor="w",
+            ).pack(fill="x", pady=(2, 0))
+
         def refresh_catalog_preview(self):
             for w in self.cards_frame.winfo_children():
+                w.destroy()
+            for w in self.cat_tabs_frame.winfo_children():
                 w.destroy()
             self.icon_refs.clear()
 
@@ -325,102 +447,89 @@ def launch_gui(args):
                 return
 
             packages = data.get("packages", [])
-            categories = sorted({p.get("category", "Sin categoría") for p in packages})
-            self.cat_combo["values"] = ["Todas"] + categories
+
+            # Agrupar paquetes normalizando categoría
+            grouped = defaultdict(list)
+            for pkg in packages:
+                cat_norm = normalize_category(pkg.get("category", ""))
+                grouped[cat_norm].append(pkg)
+
+            categories = sorted(grouped.keys())
+            all_options = ["Todas"] + categories
+            self.cat_combo["values"] = all_options
 
             selected_cat = self.vars["filter_cat"].get()
+            if selected_cat not in all_options:
+                selected_cat = "Todas"
+                self.vars["filter_cat"].set("Todas")
+
+            # Dibujar botones rápidos de pestañas por categoría con contador
+            btn_all_txt = f"Todas ({len(packages)})"
+            btn_all = tk.Button(
+                self.cat_tabs_frame,
+                text=btn_all_txt,
+                relief="sunken" if selected_cat == "Todas" else "raised",
+                bg="#0067c0" if selected_cat == "Todas" else "#e1e4e8",
+                fg="#ffffff" if selected_cat == "Todas" else "#1f2328",
+                font=("Sans", 8, "bold"),
+                padx=8,
+                pady=2,
+                command=lambda: self._select_category("Todas"),
+            )
+            btn_all.pack(side="left", padx=(0, 4))
+
+            for cat_name in categories:
+                is_active = selected_cat == cat_name
+                b = tk.Button(
+                    self.cat_tabs_frame,
+                    text=f"{cat_name} ({len(grouped[cat_name])})",
+                    relief="sunken" if is_active else "raised",
+                    bg="#0067c0" if is_active else "#e1e4e8",
+                    fg="#ffffff" if is_active else "#1f2328",
+                    font=("Sans", 8, "bold"),
+                    padx=8,
+                    pady=2,
+                    command=lambda c=cat_name: self._select_category(c),
+                )
+                b.pack(side="left", padx=(0, 4))
+
+            # Filtrar paquetes a mostrar
             if selected_cat != "Todas":
-                filtered = [p for p in packages if p.get("category") == selected_cat]
+                filtered = grouped.get(selected_cat, [])
             else:
                 filtered = packages
 
             self.summary_lbl.configure(text=f"Mostrando {len(filtered)} de {len(packages)} paquetes")
 
             if not filtered:
-                tk.Label(self.cards_frame, text="No hay paquetes para mostrar en esta categoría.", bg="#1b1f24", fg="#999999", pady=24).pack(fill="x")
+                tk.Label(
+                    self.cards_frame,
+                    text="No hay paquetes para mostrar en esta categoría.",
+                    bg="#1b1f24",
+                    fg="#999999",
+                    pady=24,
+                ).pack(fill="x")
                 return
 
-            for pkg in filtered:
-                card = tk.Frame(self.cards_frame, bg="#252a32", bd=1, relief="solid", padx=10, pady=8)
-                card.pack(fill="x", padx=8, pady=5)
+            if selected_cat == "Todas" and self.vars["group_by_cat"].get():
+                for cat_name in categories:
+                    header = tk.Frame(self.cards_frame, bg="#161b22", pady=4, padx=10)
+                    header.pack(fill="x", padx=8, pady=(10, 2))
+                    tk.Label(
+                        header,
+                        text=f"▸ {cat_name.upper()} ({len(grouped[cat_name])})",
+                        bg="#161b22",
+                        fg="#58a6ff",
+                        font=("Sans", 9, "bold"),
+                        anchor="w",
+                    ).pack(side="left")
 
-                # Cargar icono PNG de 48x48
-                icon_rel = pkg.get("icon_url", "").lstrip("/")
-                icon_path = serve_dir / icon_rel if icon_rel else None
-                photo = None
-                icon_status = "Sin icono"
-
-                if icon_path and icon_path.is_file():
-                    try:
-                        photo = tk.PhotoImage(file=str(icon_path))
-                        icon_status = f"Icono OK ({photo.width()}x{photo.height()})"
-                    except Exception:
-                        photo = None
-                        icon_status = "Error al leer PNG"
-
-                if photo is None:
-                    photo = self._make_fallback_icon()
-
-                self.icon_refs.append(photo)
-
-                icon_lbl = tk.Label(card, image=photo, bg="#14171c", width=52, height=52, relief="groove")
-                icon_lbl.pack(side="left", padx=(0, 12))
-
-                info = tk.Frame(card, bg="#252a32")
-                info.pack(side="left", fill="both", expand=True)
-
-                title_row = tk.Frame(info, bg="#252a32")
-                title_row.pack(fill="x")
-
-                name = pkg.get("name", pkg.get("id", "Sin nombre"))
-                ver = pkg.get("version", "?")
-                cat = pkg.get("category", "-")
-                arch = pkg.get("arch", "-")
-
-                tk.Label(
-                    title_row,
-                    text=f"{name}  v{ver}",
-                    bg="#252a32",
-                    fg="#ffffff",
-                    font=("Sans", 10, "bold"),
-                ).pack(side="left")
-
-                tk.Label(
-                    title_row,
-                    text=f"[{cat} · {arch}]",
-                    bg="#252a32",
-                    fg="#58a6ff",
-                    font=("Sans", 9, "bold"),
-                ).pack(side="right")
-
-                exe = pkg.get("executable", "")
-                install_dir = pkg.get("install_dir", "")
-                args_txt = f" {pkg['args']}" if pkg.get("args") else ""
-                tk.Label(
-                    info,
-                    text=f"ID: {pkg.get('id', '')}  |  Destino: {install_dir}\\{exe}{args_txt}",
-                    bg="#252a32",
-                    fg="#c9d1d9",
-                    font=("Monospace", 8),
-                    anchor="w",
-                ).pack(fill="x", pady=(2, 0))
-
-                # Verificar existencia del ZIP
-                dl_rel = pkg.get("download_url", "").lstrip("/")
-                zip_path = serve_dir / dl_rel if dl_rel else None
-                zip_ok = bool(zip_path and zip_path.is_file())
-                size_str = format_size(pkg.get("size_bytes", 0))
-                zip_status = f"ZIP OK ({size_str})" if zip_ok else "ZIP FALTANTE"
-                zip_color = "#3fb950" if zip_ok else "#f85149"
-
-                tk.Label(
-                    info,
-                    text=f"{zip_status}  ·  {icon_status}",
-                    bg="#252a32",
-                    fg=zip_color,
-                    font=("Sans", 8, "bold"),
-                    anchor="w",
-                ).pack(fill="x", pady=(2, 0))
+                    for pkg in grouped[cat_name]:
+                        self._render_package_card(self.cards_frame, serve_dir, pkg, cat_name)
+            else:
+                for pkg in filtered:
+                    cat_disp = normalize_category(pkg.get("category", ""))
+                    self._render_package_card(self.cards_frame, serve_dir, pkg, cat_disp)
 
         def _on_close(self):
             self._stop_server()
