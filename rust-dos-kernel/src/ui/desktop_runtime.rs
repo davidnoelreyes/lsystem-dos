@@ -593,6 +593,20 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
         let hh = ((r.hour as i32 + unsafe { TZ_OFF }) % 24 + 24) % 24;
         draw_text_ascii(buf, buf.width-64, buf.height-30, &format!("{:02}:{:02}", hh, r.minute), rgb(0xFF,0xFF,0xFF));
     }
+    { // tray de red (IP DHCP) junto al reloj
+        // IP asignada por DHCP (activo) o por defecto
+        let ip = unsafe { crate::net::pktdrv::active_ip() }.unwrap_or([10,0,2,15u8]);
+        let ipstr: alloc::string::String = alloc::format!("{}.{}.{}.{}", ip[0],ip[1],ip[2],ip[3]);
+        // Dibujar un pequeño cuadrado de color de red (azul claro) de 8x8
+        let bx = buf.width - 64 - 16 - 8; let by = buf.height - 26 - 8;
+        grfx2::rectfill(buf, bx, by, 8, 8, rgb(0x7A,0x9A,0xCC));
+        grfx2::rect(buf, bx, by, 8, 8, rgb(0xFF,0xFF,0xFF));
+        // Símbolo de red simple: líneas (estilo Windows)
+        for i in 0..3 { let ry = by + 1 + i; for i2 in 0..3 { let rx = bx + 1 + i2; grfx2::put_pixel(buf, rx, ry, rgb(0xFF,0xFF,0xFF)); } }
+        for i in 0..2 { let rx = bx + 1 + i; for ry in 0..3 { grfx2::put_pixel(buf, rx, ry+3, rgb(0xFF,0xFF,0xFF)); } }
+        // Texto con la IP a la izquierda del reloj
+        draw_text_ascii(buf, buf.width-56- (ipstr.len() as i32)*8, buf.height-28, &ipstr, rgb(0xFF,0xFF,0xFF));
+    }
 
     for zi in 0..6 {
         let i = Z[zi];
