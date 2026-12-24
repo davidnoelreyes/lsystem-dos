@@ -117,9 +117,12 @@ pub fn http_get(ip:[u8;4], port:u16, path:&str, out:&mut [u8]) -> Option<usize> 
     send(0x18, seq, ack, &req[..p]); seq = seq.wrapping_add(p as u32);
 
     let mut total=0usize;
-    for _ in 0..8000u32 {
-        if total >= out.len() { break; }
-        if let Some(n)=unsafe { super::pktdrv::poll_frame(&mut rx) } {
+    let mut idle: u32 = 0;
+    let mut done = false;
+    while !done && idle < 12000 {
+        let mut got_any = false;
+        while let Some(n)=unsafe { super::pktdrv::poll_frame(&mut rx) } {
+            got_any = true;
             if n>=54 && u16::from_be_bytes([rx[12],rx[13]])==0x0800 && rx[23]==6 {
                 let sport=u16::from_be_bytes([rx[34],rx[35]]); let dport=u16::from_be_bytes([rx[36],rx[37]]);
                 if sport==port && dport==src_port {
@@ -128,16 +131,20 @@ pub fn http_get(ip:[u8;4], port:u16, path:&str, out:&mut [u8]) -> Option<usize> 
                     if n>data_off {
                         let data=&rx[data_off..n];
                         let can = core::cmp::min(data.len(), out.len().saturating_sub(total));
-                        out[total..total+can].copy_from_slice(&data[..can]); total+=can;
+                        if can>0 { out[total..total+can].copy_from_slice(&data[..can]); total+=can; }
                     }
                     let flags=rx[47];
                     let rseq=u32::from_be_bytes([rx[38],rx[39],rx[40],rx[41]]);
                     let seg_len = n.saturating_sub(14+ihl+thl) as u32;
                     if seg_len>0 { ack = rseq.wrapping_add(seg_len); send(0x10, seq, ack, &[]); }
-                    if (flags & 0x01)!=0 || (flags & 0x04)!=0 { break; }
+                    if (flags & 0x01)!=0 || (flags & 0x04)!=0 { done = true; break; }
+                    if total >= out.len() { done = true; break; }
                 }
             }
         }
+        if done { break; }
+        if got_any { idle = 0; continue; }
+        idle += 1;
         unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)); }
     }
     // strip HTTP headers
