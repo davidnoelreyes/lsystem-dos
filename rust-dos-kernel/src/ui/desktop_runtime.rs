@@ -816,7 +816,12 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
                 let filtered = store_filtered();
                 let sel = unsafe { STORE_SEL };
                 if filtered.is_empty() {
-                    draw_text_ascii(buf, c.x + 12, c.y + 66, "Sin apps en esta categoria", rgb(0x80,0x80,0x80));
+                    let msg = if unsafe { STORE_ITEMS.as_ref().map(|v| v.is_empty()).unwrap_or(true) } {
+                        "Catalogo no cargado. Pulsa 'Actualizar'."
+                    } else {
+                        "Sin apps en esta categoria"
+                    };
+                    draw_text_ascii(buf, c.x + 12, c.y + 66, msg, rgb(0x80,0x80,0x80));
                 }
                 let top = unsafe { STORE_TOP };
                 for row in 0..STORE_ROWS {
@@ -850,12 +855,14 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
                 // detalle del seleccionado
                 let selinfo = filtered.get(sel).and_then(|&ii| unsafe { STORE_ITEMS.as_ref() }.and_then(|v| v.get(ii)).map(|it| format!("Seleccionado: {} v{} ({})", it.name, it.version, it.category)));
                 if let Some(t) = selinfo { draw_text_ascii(buf, c.x + 12, c.y + c.h - 82, &t, fg); }
-                // boton instalar + progreso
-                grfx2::rectfill(buf, c.x + 12, c.y + c.h - 56, 148, 24, accent);
-                draw_text_ascii(buf, c.x + 20, c.y + c.h - 51, "Instalar", rgb(0xFF,0xFF,0xFF));
-                grfx2::rectfill(buf, c.x + 170, c.y + c.h - 52, 300, 16, rgb(0xD8,0xD8,0xD8));
-                grfx2::rectfill(buf, c.x + 170, c.y + c.h - 52, ((300 * p.min(100)) / 100) as i32, 16, accent);
-                draw_text_ascii(buf, c.x + 484, c.y + c.h - 52, &format!("{}%", p.min(100)), fg);
+                // botones instalar/actualizar + progreso
+                grfx2::rectfill(buf, c.x + 12, c.y + c.h - 56, 110, 24, accent);
+                draw_text_ascii(buf, c.x + 22, c.y + c.h - 51, "Instalar", rgb(0xFF,0xFF,0xFF));
+                grfx2::rectfill(buf, c.x + 130, c.y + c.h - 56, 110, 24, rgb(0x60,0x80,0x60));
+                draw_text_ascii(buf, c.x + 136, c.y + c.h - 51, "Actualizar", rgb(0xFF,0xFF,0xFF));
+                grfx2::rectfill(buf, c.x + 250, c.y + c.h - 52, 220, 16, rgb(0xD8,0xD8,0xD8));
+                grfx2::rectfill(buf, c.x + 250, c.y + c.h - 52, ((220 * p.min(100)) / 100) as i32, 16, accent);
+                draw_text_ascii(buf, c.x + 476, c.y + c.h - 52, &format!("{}%", p.min(100)), fg);
                 let msg = unsafe { STORE_MSG.as_deref() }.unwrap_or("");
                 draw_text_ascii(buf, c.x + 12, c.y + c.h - 24, &format!("{} {}", fs.status, msg), fg);
             }
@@ -1087,9 +1094,17 @@ pub fn run(fb: &mut Framebuffer) -> ! {
             unsafe {
                 match crate::net::store_selftest::fetch_catalog(&mut CAT_SCRATCH) {
                     Some(n) => store_parse(core::str::from_utf8(&CAT_SCRATCH[..n]).unwrap_or(""), "del servidor"),
-                    None => { STORE_MSG = Some(String::from("Sin red: catalogo no disponible")); }
+                    None => {
+                        STORE_MSG = Some(String::from("Sin red: catalogo no disponible (pulsa Actualizar)"));
+                        if STORE_ITEMS.is_none() { STORE_ITEMS = Some(Vec::new()); }
+                    }
                 }
             }
+            need_redraw = true;
+        }
+        // auto-cargar catalogo al abrir Store por primera vez
+        if unsafe { WINS[2].visible } && unsafe { STORE_ITEMS.is_none() } && !unsafe { PENDING_CATALOG } {
+            unsafe { PENDING_CATALOG = true; STORE_MSG = Some(String::from("Cargando catalogo...")); }
             need_redraw = true;
         }
         if let Some((id, name, category, url)) = unsafe { PENDING_INSTALL.take() } {
@@ -1326,7 +1341,7 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                                     if my>=c.y+58+(STORE_ROWS as i32)*30-14 && my<=c.y+58+(STORE_ROWS as i32)*30 { unsafe { if STORE_TOP+STORE_ROWS<nf { STORE_TOP+=1; } } }
                                 }
                                 // boton Instalar (paquete seleccionado)
-                                if mx>=c.x+12 && mx<=c.x+160 && my>=c.y+c.h-56 && my<=c.y+c.h-32 {
+                                if mx>=c.x+12 && mx<=c.x+122 && my>=c.y+c.h-56 && my<=c.y+c.h-32 {
                                     let item = store_filtered().get(unsafe { STORE_SEL }).and_then(|&ii| unsafe { STORE_ITEMS.as_ref() }.and_then(|v| v.get(ii)))
                                         .map(|it| (it.id.clone(), it.name.clone(), it.category.clone(), it.url.clone()));
                                     match item {
@@ -1337,13 +1352,19 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                                         }
                                         _ => {
                                             if unsafe { STORE_ITEMS.as_ref().map(|v| v.is_empty()).unwrap_or(true) } {
-                                                fs.status = String::from("Catalogo vacio: abre Store o usa STORE LIST");
+                                                fs.status = String::from("Catalogo vacio: cargando...");
                                                 store_load();
                                             } else {
                                                 fs.status = String::from("Selecciona una app");
                                             }
                                         }
                                     }
+                                }
+                                // boton Actualizar catalogo
+                                if mx>=c.x+130 && mx<=c.x+240 && my>=c.y+c.h-56 && my<=c.y+c.h-32 {
+                                    fs.status = String::from("Cargando catalogo...");
+                                    store_load();
+                                    need_redraw = true;
                                 }
                             }
                         }
