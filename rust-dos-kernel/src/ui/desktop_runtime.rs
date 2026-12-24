@@ -1218,7 +1218,15 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                             let now = pit::ticks() as u32;
                             let dbl = match unsafe{LAST_DESK_CLICK} { Some((lx,ly,lt)) => (lx-mx).abs()<6 && (ly-my).abs()<6 && now.wrapping_sub(lt)<100, None=>false };
                             { let mut sp=SerialPort::com1(); let _=write!(sp, "[DESK] click icon ii={} pos={},{} last={:?} now={} dbl={} drag={}\n", ii, mx, my, unsafe{LAST_DESK_CLICK}, now, dbl, unsafe{DRAG_ICON.is_some()}); }
-                            unsafe{ LAST_DESK_CLICK = Some((mx,my,now)); DRAG_ICON = Some((ii, mx-ICONS[ii].0, my-ICONS[ii].1)); }
+                            unsafe{
+                                LAST_DESK_CLICK = Some((mx,my,now));
+                                if ii < 6 {
+                                    DRAG_ICON = Some((ii, mx-ICONS[ii].0, my-ICONS[ii].1));
+                                } else {
+                                    // accesos directos: no arrastrar (posicion fija)
+                                    DRAG_ICON = None;
+                                }
+                            }
                             if dbl {
                                 if ii<6 { unsafe{ WINS[ii].visible=true; MINIMIZED[ii]=false; bring_front(ii); if ii==1 { ls_into(&mut fs); } if ii==2 { store_load(); } } }
                                 else {
@@ -1384,7 +1392,14 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                 } need_redraw=true; }
             }
             if unsafe{DRAG_ICON.is_some()} && left {
-                if let Some((i,dx,dy)) = unsafe{DRAG_ICON} { unsafe{ ICONS[i].0 = (CUR_X-dx).max(0); ICONS[i].1 = (CUR_Y-dy).max(0); } need_redraw=true; }
+                if let Some((i,dx,dy)) = unsafe{DRAG_ICON} {
+                    if i < 6 {
+                        unsafe{ ICONS[i].0 = (CUR_X-dx).max(0); ICONS[i].1 = (CUR_Y-dy).max(0); }
+                        need_redraw=true;
+                    } else {
+                        unsafe { DRAG_ICON = None; }
+                    }
+                }
             }
             if !need_redraw { cursor_only = true; }
         }
