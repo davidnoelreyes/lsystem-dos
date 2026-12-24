@@ -47,17 +47,17 @@ pub fn run() {
     if url_len == 0 { let def=b"/packages/links2-2.30.zip"; url[..def.len()].copy_from_slice(def); url_len=def.len(); }
 
     // Descargar ZIP
-    let mut zip = [0u8; 16384];
+    static mut ZBUF2: [u8; 2*1024*1024] = [0u8; 2*1024*1024]; let zip = unsafe { &mut *core::ptr::addr_of_mut!(ZBUF2) };
     let url_s = core::str::from_utf8(&url[..url_len]).unwrap_or("/packages/links2-2.30.zip");
     let mut zn = 0usize;
     if http_catalog {
-        if let Some(n) = super::http::http_get([10,0,2,2], port, url_s, &mut zip) {
+        if let Some(n) = super::http::http_get([10,0,2,2], port, url_s, zip) {
             if n > 30 { zn = n; let _ = writeln!(s, "[OK] App Store: paquete ZIP descargado ({} bytes)", zn); }
         }
     }
     if zn == 0 {
         // fallback: zip pre-cargado en FAT
-        if let Ok(n) = crate::dos::read_file_cwd(b"LINKS2.ZIP", &mut zip) {
+        if let Ok(n) = crate::dos::int21::read_file_cwd(b"LINKS2.ZIP", zip) {
             zn = n; let _ = writeln!(s, "[INFO] App Store: paquete ZIP local (fallback, {} bytes)", zn);
         }
     }
@@ -116,7 +116,7 @@ pub fn fetch_catalog(out: &mut [u8]) -> Option<usize> {
 pub fn install_package(id: &str, name: &str, category: &str, url: &str) -> usize {
     let mut s = crate::arch::serial::SerialPort::com1();
     let idu = id.to_ascii_uppercase();
-    static mut ZBUF: [u8; 2*1024*1024] = [0; 2*1024*1024];
+    static mut ZBUF: [u8; 20*1024*1024] = [0; 20*1024*1024];
     let zip = unsafe { &mut *core::ptr::addr_of_mut!(ZBUF) };
     let mut zn = match super::http::http_get(STORE_IP, STORE_PORT, url, zip) {
         Some(n) if n > 30 => { let _ = writeln!(s, "[OK] Store GUI: paquete descargado ({} bytes) {}", n, url); n }

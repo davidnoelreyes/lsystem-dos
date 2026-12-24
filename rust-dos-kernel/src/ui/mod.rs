@@ -4,6 +4,7 @@
 use crate::drivers::fb::Framebuffer;
 
 mod icons;
+pub mod game_icons;
 
 pub mod gfx;
 pub mod compositor;

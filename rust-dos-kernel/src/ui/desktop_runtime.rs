@@ -275,6 +275,34 @@ unsafe fn draw_app_icon_sz(buf:&mut OzoneBuffer, x:i32, y:i32, label:&str, size:
 }
 unsafe fn draw_app_icon(buf:&mut OzoneBuffer, x:i32, y:i32, label:&str){ draw_app_icon_sz(buf, x, y, label, 34, 0); }
 
+unsafe fn draw_store_icon(buf:&mut OzoneBuffer, x:i32, y:i32, id:&str, _icon_url:&str, label:&str, size:i32, cat_idx:u8) {
+    // iconos reales embebidos (del catálogo)
+    let icon: Option<&[u32; 1024]> = if id == "heretic" {
+        Some(&crate::ui::game_icons::ICON_HERETIC)
+    } else if id == "doom2" {
+        Some(&crate::ui::game_icons::ICON_DOOM2)
+    } else {
+        None
+    };
+    if let Some(src) = icon {
+        for py in 0..size {
+            for px in 0..size {
+                let sx = ((px as usize) * 32) / (size as usize);
+                let sy = ((py as usize) * 32) / (size as usize);
+                let c = src[sy * 32 + sx];
+                let a = ((c >> 24) & 0xFF) as u8;
+                if a < 20 { continue; }
+                let b = (c & 0xFF) as u8;
+                let g = ((c >> 8) & 0xFF) as u8;
+                let r = ((c >> 16) & 0xFF) as u8;
+                grfx2::put_pixel(buf, x+px, y+py, rgb(r,g,b));
+            }
+        }
+        return;
+    }
+    draw_app_icon_sz(buf, x, y, label, size, cat_idx);
+}
+
 /// Carga los accesos directos de C:\DESKTOP\*.LNK (formato NAME|TARGET).
 fn shortcuts_load(){
     let mut names: [[u8;13]; 8] = [[0;13]; 8];
@@ -801,7 +829,7 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
                         grfx2::rectfill(buf, c.x + 6, ry, c.w - 12, 28, rgb(0xDC,0xE8,0xF8));
                         grfx2::rect(buf, c.x + 6, ry, c.w - 12, 28, accent);
                     }
-                    // Ícono por categoría (usar colores STORE_CAT_COLORS)
+                    // Ícono por categoría (usar colores STORE_CAT_COLORS) o icono real del catálogo
             let cat_idx = match it.category.as_str() {
                 "Juegos" => 0,
                 "Aplicaciones" => 1,
@@ -810,7 +838,7 @@ unsafe fn draw_ui(buf:&mut OzoneBuffer, term:&TermState, fs:&FsState, ed:&Editor
                 "Multimedia" => 4,
                 _ => 5,
             };
-            unsafe { draw_app_icon_sz(buf, c.x + 10, ry + 2, &it.name, 24, cat_idx); }
+            unsafe { draw_store_icon(buf, c.x + 10, ry + 2, &it.id, &it.icon_url, &it.name, 24, cat_idx); }
                     draw_text_ascii(buf, c.x + 42, ry + 6, &it.name, fg);
                     draw_text_ascii(buf, c.x + 250, ry + 6, &format!("v{}  [{}]  {}", it.version, it.id, it.category), rgb(0x60,0x60,0x60));
                 }
@@ -1073,7 +1101,7 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                 let mut sp=SerialPort::com1(); let _=write!(sp, "[OK] Store GUI: paquete instalado\n");
             } else {
                 unsafe { STORE_PROGRESS = 0; }
-                fs.status = String::from("Error de instalacion (red)");
+                fs.status = String::from("Instalacion fallo (red o paquete no valido)");
             }
             need_redraw = true;
         }
@@ -1307,7 +1335,14 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                                             unsafe { STORE_PROGRESS = 10; PENDING_INSTALL = Some((id, name, category, url)); }
                                             need_redraw = true;
                                         }
-                                        _ => { fs.status = String::from("Selecciona una app"); }
+                                        _ => {
+                                            if unsafe { STORE_ITEMS.as_ref().map(|v| v.is_empty()).unwrap_or(true) } {
+                                                fs.status = String::from("Catalogo vacio: abre Store o usa STORE LIST");
+                                                store_load();
+                                            } else {
+                                                fs.status = String::from("Selecciona una app");
+                                            }
+                                        }
                                     }
                                 }
                             }
