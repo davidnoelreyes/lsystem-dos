@@ -1,0 +1,18 @@
+THIRD-PARTY NOTICES - L-SYSTEM DOS
+==================================
+
+This project references and was audited against the following third-party
+project for CPU/DPMI/DOS-extender architecture study. No source code from
+rust-dos is currently vendored or compiled into L-SYSTEM DOS.
+
+1) rust-dos (reference/audit only; no code copied into this tree)
+   - URL: https://github.com/dividebysandwich/rust-dos
+   - License: GNU General Public License v2.0 (GPL-2.0)
+   - Copyright: rust-dos contributors (see upstream repository)
+
+   Upstream license text is available at:
+   https://github.com/dividebysandwich/rust-dos/blob/master/LICENSE
+
+   If GPL-2.0 code from rust-dos is copied or adapted into L-SYSTEM DOS in
+   the future, the copied/adapted files MUST retain their original copyright
+   headers and the resulting combined work MUST comply with GPL-2.0 terms.

@@ -233,6 +233,17 @@ fn run_dos_file(cmdline:&str, term:&mut TermState){
                 let _ = n;
                 return;
             }
+            // Detectar ejecutables DOS4GW/386 (modo protegido) - no soportados por emu86
+            let head = &buf[..n.min(8192)];
+            let is_dos4gw = head.windows(6).any(|w| w == b"DOS/4G" || w == b"DOS4GW")
+                || head.windows(5).any(|w| w == b"PMODE" || w == b"WDOSX");
+            if is_dos4gw {
+                term.lines.push(format!("[DOS] {}: ejecutable 386/DOS extender (DOS4GW/PMODE).", used));
+                term.lines.push(String::from("Requiere CPU 386 + DPMI en modo protegido."));
+                term.lines.push(String::from("No ejecutable en emu86 (16-bit). Instalacion OK."));
+                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] {}: DOS4GW/386 detectado, no soportado por emu86\n", used); }
+                return;
+            }
             if crate::dos::emu86::start_image(&buf[..n]) {
                 if !args.is_empty() { crate::dos::emu86::set_cmd_tail(args); }
                 { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] {} ({} bytes) emu8086 (sesion) args='{}'\n", used, n, args.trim()); }
