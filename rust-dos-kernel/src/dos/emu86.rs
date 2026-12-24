@@ -1336,7 +1336,17 @@ impl Cpu8086 {
                 0xEF => {}
                 _ => {
                     static mut OP_N: u32 = 0;
-                    unsafe { if OP_N < 30 { let mut s=SerialPort::com1(); let _=writeln!(s, "[emu86] OP {:02X} no soportado en CS:IP={:04X}:{:04X}", op, self.cs, self.ip.wrapping_sub(1)); OP_N+=1; } }
+                    unsafe {
+                        if OP_N < 30 {
+                            let mut s=SerialPort::com1();
+                            if op == 0x66 || op == 0x67 {
+                                let _=writeln!(s, "[emu86] OP {:02X} (prefijo 386/32-bit) no soportado: este programa requiere DOS extender/DPMI (ej. DOS4GW). No ejecutable en emu86. CS:IP={:04X}:{:04X}", op, self.cs, self.ip.wrapping_sub(1));
+                            } else {
+                                let _=writeln!(s, "[emu86] OP {:02X} no soportado en CS:IP={:04X}:{:04X}", op, self.cs, self.ip.wrapping_sub(1));
+                            }
+                            OP_N+=1;
+                        }
+                    }
                     self.fault = true;
                     self.halted = true;
                 }

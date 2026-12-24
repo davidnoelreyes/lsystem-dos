@@ -1144,7 +1144,7 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                 let sn2=crate::dos::emu86::take_text_screen(&mut scr2);
                 let t2=core::str::from_utf8(&scr2[..sn2]).unwrap_or("");
                 { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] fin sesion st={}\n[EXEC] screen final:\n{}-end-\n", st, t2); }
-                term.lines.push(String::from(if st==1 { "[programa terminado]" } else { "[programa abortado: opcode no soportado]" }));
+                term.lines.push(String::from(if st==1 { "[programa terminado]" } else { "[programa abortado: instruccion/CPU no soportada (requiere 386/DOS extender/DPMI, ej. DOS4GW)]" }));
             }
             need_redraw = true;
         }
