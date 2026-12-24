@@ -26,13 +26,13 @@ fn tcp_checksum(src:[u8;4], dst:[u8;4], tcp:&[u8]) -> u16 {
 }
 
 pub fn http_get(ip:[u8;4], port:u16, path:&str, out:&mut [u8]) -> Option<usize> {
-    // MAC/IP de la NIC activa (e1000 global o pktdrv)
+    // MAC/IP de la NIC activa (e1000 global o pktdrv). Usar la IP asignada por DHCP.
     let (our_mac, our_ip) = unsafe {
         if let Some(nic) = super::e1000::global_mut() {
-            (nic.mac, [10,0,2,15u8])
+            (nic.mac, super::pktdrv::active_ip().unwrap_or([10,0,2,15u8]))
         } else {
             let p = super::pktdrv::PKT;
-            (p.mac, [10,0,2,15u8])
+            (p.mac, super::pktdrv::active_ip().unwrap_or([10,0,2,15u8]))
         }
     };
     // Enrutado: si el destino no esta en nuestra subred, se usa el gateway.

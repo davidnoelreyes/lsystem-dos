@@ -14,6 +14,15 @@ pub struct PktState {
 pub struct PktReceiver { pub handle:u16, pub class:u8, pub typ:u16, pub es:u16, pub di:u16, pub active:bool }
 
 pub static mut PKT: PktState = PktState { installed:true, handle:1, class:1, number:0xFFFF, iftype:1, mac:[0x52,0x54,0x00,0x12,0x34,0x56] };
+
+/// IP asignada por DHCP (None hasta que el NIC reciba OFFER/ACK).
+pub static mut ACTIVE_IP: Option<[u8;4]> = None;
+
+pub fn set_active_ip(ip:[u8;4]) { unsafe { ACTIVE_IP = Some(ip); } }
+
+pub fn active_ip() -> Option<[u8;4]> {
+    unsafe { ACTIVE_IP }
+}
 pub static mut RECEIVERS: [PktReceiver; 4] = [PktReceiver{handle:0,class:0,typ:0,es:0,di:0,active:false};4];
 
 pub fn set_mac(mac:[u8;6]) { unsafe { PKT.mac = mac; } }

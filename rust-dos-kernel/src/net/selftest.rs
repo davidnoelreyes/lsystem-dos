@@ -234,7 +234,11 @@ pub fn run_e1000_dhcp_test() {
             }
             if got_ip.is_some() { break; }
         }
-        if let Some(yi)=got_ip { let _=writeln!(s, "[OK] NIC & INT 60h: IP DHCP {}.{}.{}.{} obtenida por capa L-SYSTEM NetDevice", yi[0],yi[1],yi[2],yi[3]); return; }
+        if let Some(yi)=got_ip {
+            let _=writeln!(s, "[OK] NIC & INT 60h: IP DHCP {}.{}.{}.{} obtenida por capa L-SYSTEM NetDevice", yi[0],yi[1],yi[2],yi[3]);
+            super::pktdrv::set_active_ip(yi);
+            return;
+        }
         let _=writeln!(s, "[WARN] DHCP sin ACK");
     }
 }
