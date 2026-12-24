@@ -145,6 +145,29 @@ impl CpuRunner {
                 _ => { op = b; break; }
             }
         }
+        // REP string ops
+        if let Some(rp) = rep {
+            let is_str = matches!(op, 0xA4|0xA5|0xA6|0xA7|0xAA|0xAB|0xAC|0xAD|0xAE|0xAF);
+            if is_str {
+                let mut guard: u32 = 0;
+                loop {
+                    let cx = if addr32 { self.cpu.ecx } else { (self.cpu.ecx & 0xFFFF) as u32 };
+                    if cx == 0 { break; }
+                    if addr32 { self.cpu.ecx = self.cpu.ecx.wrapping_sub(1); } else { let c=(self.cpu.ecx as u16).wrapping_sub(1); self.cpu.ecx = (self.cpu.ecx & 0xFFFF_0000) | (c as u32); }
+                    if let Some(intn) = self.exec_op(op, op32, addr32, seg_ov, None) { return Some(intn); }
+                    if self.cpu.halted || self.cpu.fault { return None; }
+                    let is_cmp = matches!(op, 0xA6|0xA7|0xAE|0xAF);
+                    if is_cmp {
+                        if rp == 0xF3 && !self.cpu.zf() { break; } // REPE/REPZ
+                        if rp == 0xF2 && self.cpu.zf() { break; }  // REPNE/REPNZ
+                    }
+                    guard += 1;
+                    if guard > 0x40000 { break; } // safety
+                }
+                self.steps += 1;
+                return None;
+            }
+        }
         self.exec_op(op, op32, addr32, seg_ov, rep)
     }
 

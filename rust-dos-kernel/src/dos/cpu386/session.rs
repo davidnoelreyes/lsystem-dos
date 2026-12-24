@@ -33,8 +33,14 @@ pub fn start_le(exe: &[u8]) -> bool {
 /// Ejecuta un slice de instrucciones. Devuelve 0=corriendo,1=terminado,2=fault.
 pub fn step_slice(steps: usize) -> u8 {
     unsafe {
+        static mut TICKS: u32 = 0;
         let sess = match SESSION.as_mut() { Some(s) => s, None => return 1 };
         if !sess.active { return 1; }
+        TICKS += 1;
+        if TICKS % 200 == 0 {
+            let mut sp = SerialPort::com1();
+            let _ = writeln!(sp, "[LE] tick={} EIP={:08X} ESP={:08X} EAX={:08X} CS={:04X} PE={}", TICKS, sess.runner.cpu.eip, sess.runner.cpu.esp, sess.runner.cpu.eax, sess.runner.cpu.cs.sel, sess.runner.cpu.pe() as u8);
+        }
         for _ in 0..steps {
             let int = sess.runner.step();
             if let Some(n) = int {
