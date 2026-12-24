@@ -1,6 +1,8 @@
 //! Subsystem DOS del Hito 2: registros, IDT/INT 21h, MCB, PSP y despacho.
 
 pub mod emu86;
+pub mod cpu386;
+pub mod le_loader;
 pub mod extmem;
 pub mod djgpp_pm;
 pub mod fdos_kernel;

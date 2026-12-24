@@ -191,7 +191,7 @@ fn try_load(cand:&str, buf:&mut [u8]) -> Option<(usize,String)> {
 }
 
 fn run_dos_file(cmdline:&str, term:&mut TermState){
-    static mut PROG_BUF: [u8; 512*1024] = [0; 512*1024];
+    static mut PROG_BUF: [u8; 2*1024*1024] = [0; 2*1024*1024];
     let line = cmdline.trim();
     let (name, args) = match line.find(|c: char| c == ' ' || c == '\t') {
         Some(i) => (&line[..i], &line[i..]),
@@ -233,15 +233,26 @@ fn run_dos_file(cmdline:&str, term:&mut TermState){
                 let _ = n;
                 return;
             }
-            // Detectar ejecutables DOS4GW/386 (modo protegido) - no soportados por emu86
+            // DOS4GW/PMODE/LE: ejecutar con motor 386 + DPMI + LE loader
             let head = &buf[..n.min(8192)];
             let is_dos4gw = head.windows(6).any(|w| w == b"DOS/4G" || w == b"DOS4GW")
                 || head.windows(5).any(|w| w == b"PMODE" || w == b"WDOSX");
-            if is_dos4gw {
-                term.lines.push(format!("[DOS] {}: ejecutable 386/DOS extender (DOS4GW/PMODE).", used));
-                term.lines.push(String::from("Requiere CPU 386 + DPMI en modo protegido."));
-                term.lines.push(String::from("No ejecutable en emu86 (16-bit). Instalacion OK."));
-                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] {}: DOS4GW/386 detectado, no soportado por emu86\n", used); }
+            let is_le = {
+                let mut v=false;
+                if n>=0x40 && buf[0]==b'M' && (buf[1]==b'Z'||buf[1]==0x5A) {
+                    let le_off = u32::from_le_bytes([buf[0x3C],buf[0x3D],buf[0x3E],buf[0x3F]]) as usize;
+                    if le_off+2 < n { v = buf[le_off]==b'L' && (buf[le_off+1]==b'E' || buf[le_off+1]==b'X'); }
+                }
+                v
+            };
+            if is_dos4gw || is_le {
+                { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] {}: DOS4GW/LE detectado, iniciando cpu386\n", used); }
+                term.lines.push(format!("[DOS] {}: cargando LE/386...", used));
+                if crate::dos::cpu386::session::start_le(&buf[..n]) {
+                    term.lines.push(String::from("[DOS] LE cargado, ejecutando (cpu386+DPMI)..."));
+                } else {
+                    term.lines.push(String::from("[DOS] No se pudo cargar LE (stub DOS4GW sin LE directo)."));
+                }
                 return;
             }
             if crate::dos::emu86::start_image(&buf[..n]) {
@@ -1156,6 +1167,14 @@ pub fn run(fb: &mut Framebuffer) -> ! {
                 let t2=core::str::from_utf8(&scr2[..sn2]).unwrap_or("");
                 { let mut sp=SerialPort::com1(); let _=write!(sp, "[EXEC] fin sesion st={}\n[EXEC] screen final:\n{}-end-\n", st, t2); }
                 term.lines.push(String::from(if st==1 { "[programa terminado]" } else { "[programa abortado: instruccion/CPU no soportada (requiere 386/DOS extender/DPMI, ej. DOS4GW)]" }));
+            }
+            need_redraw = true;
+        }
+        // sesion LE/386 (DOS4GW)
+        if crate::dos::cpu386::session::active() {
+            let st = crate::dos::cpu386::session::step_slice(50000);
+            if st != 0 {
+                term.lines.push(String::from(if st==1 { "[LE] programa terminado" } else { "[LE] programa abortado (ver serial)" }));
             }
             need_redraw = true;
         }
