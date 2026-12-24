@@ -105,45 +105,91 @@ pub fn load_le(exe: &[u8], r: &mut CpuRunner) -> Option<LeInfo> {
         let _ = writeln!(serial, "[LE] obj{} base={:08X} size={:X} pages={}", oi+1, obj.reloc_base, obj.virt_size, obj.page_count);
     }
 
-    // aplicar fixups (LE fixup pages + records) - implementación básica
-    // fixup page table: (obj_count+1) entries of u32 offsets into fixup record table
+    // aplicar fixups (LE fixup pages + records)
     let fpt = le_off + info.fixup_page_off as usize;
     let frt = le_off + info.fixup_rec_off as usize;
     let total_pages: u32 = objects.iter().map(|o| o.page_count).sum();
+    let mut fixups_applied: u32 = 0;
+    let mut fixups_unknown: u32 = 0;
     for p in 0..total_pages as usize {
+        if fpt + (p+2)*4 > exe.len() { break; }
         let off0 = u32le(exe, fpt + p*4);
         let off1 = u32le(exe, fpt + (p+1)*4);
-        if off1 < off0 { continue; }
+        if off1 < off0 || off1 == off0 { continue; }
         let mut cur = frt + off0 as usize;
         let end = frt + off1 as usize;
         while cur + 2 <= end && cur + 2 <= exe.len() {
             let src = exe[cur]; let flags = exe[cur+1]; cur += 2;
-            // only handle common internal fixups: 32-bit offset, single target
-            if src == 0x07 { // 32-bit offset fixup
-                let src_off = u16le(exe, cur) as usize; cur += 2;
-                let target_obj = if (flags & 0x20) != 0 { u16le(exe, cur) as usize } else { exe[cur] as usize }; cur += if (flags & 0x20) != 0 {2} else {1};
-                let target_off = if (flags & 0x10) != 0 { u32le(exe, cur) as usize } else { u16le(exe, cur) as usize }; cur += if (flags & 0x10) != 0 {4} else {2};
-                let (page_obj_idx, page_in_obj) = page_to_object(&objects, p);
-                if let (Some(poi), Some(tgt)) = (page_obj_idx, objects.get(target_obj.saturating_sub(1))) {
-                    let addr = (objects[poi].reloc_base as usize) + page_in_obj * page_size + src_off;
-                    let val = tgt.reloc_base.wrapping_add(target_off as u32);
-                    if addr + 4 <= r.mem.data.len() {
-                        let old = u32::from_le_bytes([r.mem.data[addr],r.mem.data[addr+1],r.mem.data[addr+2],r.mem.data[addr+3]]);
-                        let nv = old.wrapping_add(val);
-                        r.mem.data[addr..addr+4].copy_from_slice(&nv.to_le_bytes());
+            let src_type = src & 0x0F;
+            let chain = (src & 0x20) != 0; // chain?
+            let (page_obj_idx, page_in_obj) = page_to_object(&objects, p);
+            if src_type == 0x07 { // 32-bit offset
+                let mut src_off = if chain || (flags & 0x04) != 0 { 0u16 } else { let v=u16le(exe,cur); cur+=2; v };
+                // target
+                let target_obj = if (flags & 0x20) != 0 { let v=u16le(exe,cur) as usize; cur+=2; v } else { let v=exe[cur] as usize; cur+=1; v };
+                let target_off = if (flags & 0x10) != 0 { let v=u32le(exe,cur) as u32; cur+=4; v } else { let v=u16le(exe,cur) as u32; cur+=2; v };
+                if !chain && (flags & 0x04) == 0 {
+                    if let (Some(poi), Some(tgt)) = (page_obj_idx, objects.get(target_obj.saturating_sub(1))) {
+                        let addr = (objects[poi].reloc_base as usize) + page_in_obj * page_size + (src_off as usize);
+                        let val = tgt.reloc_base.wrapping_add(target_off);
+                        if addr + 4 <= r.mem.data.len() {
+                            let old = u32::from_le_bytes([r.mem.data[addr],r.mem.data[addr+1],r.mem.data[addr+2],r.mem.data[addr+3]]);
+                            let nv = old.wrapping_add(val);
+                            r.mem.data[addr..addr+4].copy_from_slice(&nv.to_le_bytes());
+                            fixups_applied += 1;
+                        }
                     }
+                } else {
+                    // source list (chain) / additive: src_off acts as count? handle simply
+                    // flags bit2 means additive? format varies; fallback skip
+                    let count = (src_off as usize) & 0xFF;
+                    // try to read source offsets list
+                    for _ in 0..count { if cur+2<=end { let so=u16le(exe,cur) as usize; cur+=2; if let (Some(poi), Some(tgt)) = (page_obj_idx, objects.get(target_obj.saturating_sub(1))) { let addr=(objects[poi].reloc_base as usize)+page_in_obj*page_size+so; let val=tgt.reloc_base.wrapping_add(target_off); if addr+4<=r.mem.data.len(){ let old=u32::from_le_bytes([r.mem.data[addr],r.mem.data[addr+1],r.mem.data[addr+2],r.mem.data[addr+3]]); let nv=old.wrapping_add(val); r.mem.data[addr..addr+4].copy_from_slice(&nv.to_le_bytes()); fixups_applied+=1; } } } }
                 }
                 let _ = flags;
-            } else if src == 0x08 { // 32-bit selector fixup
-                let _src_off = u16le(exe, cur) as usize; cur += 2;
-                let _target_obj = if (flags & 0x20) != 0 { u16le(exe, cur) as usize } else { exe[cur] as usize }; cur += if (flags & 0x20) != 0 {2} else {1};
-                // selector fixup: write a selector (we map object index to selector later)
+            } else if src_type == 0x08 { // selector fixup (16-bit)
+                let src_off = if (flags & 0x04) != 0 { 0u16 } else { let v=u16le(exe,cur); cur+=2; v };
+                let target_obj = if (flags & 0x20) != 0 { let v=u16le(exe,cur) as usize; cur+=2; v } else { let v=exe[cur] as usize; cur+=1; v };
+                // map object to flat data selector 0x10 (flat model)
+                let sel: u16 = 0x0010;
+                if (flags & 0x04) == 0 {
+                    if let Some(poi) = page_obj_idx {
+                        let addr = (objects[poi].reloc_base as usize) + page_in_obj * page_size + (src_off as usize);
+                        if addr + 2 <= r.mem.data.len() { r.mem.data[addr..addr+2].copy_from_slice(&sel.to_le_bytes()); fixups_applied+=1; }
+                    }
+                } else {
+                    // chain
+                    let count = (src_off as usize) & 0xFF;
+                    for _ in 0..count { if cur+2<=end { let so=u16le(exe,cur) as usize; cur+=2; if let Some(poi)=page_obj_idx { let addr=(objects[poi].reloc_base as usize)+page_in_obj*page_size+so; if addr+2<=r.mem.data.len(){ r.mem.data[addr..addr+2].copy_from_slice(&sel.to_le_bytes()); fixups_applied+=1; } } } }
+                }
+                let _ = target_obj;
+            } else if src_type == 0x05 { // 16-bit offset
+                let src_off = if (flags & 0x04) != 0 { 0u16 } else { let v=u16le(exe,cur); cur+=2; v };
+                let target_obj = if (flags & 0x20) != 0 { let v=u16le(exe,cur) as usize; cur+=2; v } else { let v=exe[cur] as usize; cur+=1; v };
+                let target_off = if (flags & 0x10) != 0 { let v=u32le(exe,cur) as u32; cur+=4; v } else { let v=u16le(exe,cur) as u32; cur+=2; v };
+                if (flags & 0x04) == 0 {
+                    if let (Some(poi), Some(tgt)) = (page_obj_idx, objects.get(target_obj.saturating_sub(1))) {
+                        let addr = (objects[poi].reloc_base as usize) + page_in_obj * page_size + (src_off as usize);
+                        let val = (tgt.reloc_base.wrapping_add(target_off)) as u16;
+                        if addr + 2 <= r.mem.data.len() {
+                            let old = u16::from_le_bytes([r.mem.data[addr],r.mem.data[addr+1]]);
+                            let nv = old.wrapping_add(val);
+                            r.mem.data[addr..addr+2].copy_from_slice(&nv.to_le_bytes());
+                            fixups_applied += 1;
+                        }
+                    }
+                } else {
+                    let count = (src_off as usize) & 0xFF;
+                    for _ in 0..count { if cur+2<=end { let so=u16le(exe,cur) as usize; cur+=2; if let (Some(poi), Some(tgt)) = (page_obj_idx, objects.get(target_obj.saturating_sub(1))) { let addr=(objects[poi].reloc_base as usize)+page_in_obj*page_size+so; let val=(tgt.reloc_base.wrapping_add(target_off)) as u16; if addr+2<=r.mem.data.len(){ let old=u16::from_le_bytes([r.mem.data[addr],r.mem.data[addr+1]]); r.mem.data[addr..addr+2].copy_from_slice(&old.wrapping_add(val).to_le_bytes()); fixups_applied+=1; } } } }
+                }
             } else {
-                // unknown fixup type: skip conservatively
+                fixups_unknown += 1;
+                // unknown: skip rest of this page's fixups (safe conservative)
                 break;
             }
         }
     }
+    let _ = writeln!(serial, "[LE] fixups applied={} unknown={}", fixups_applied, fixups_unknown);
 
     // configurar CPU para entrada en modo protegido plano
     r.cpu.cr0 |= 1; // PE

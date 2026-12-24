@@ -37,9 +37,16 @@ pub fn step_slice(steps: usize) -> u8 {
         let sess = match SESSION.as_mut() { Some(s) => s, None => return 1 };
         if !sess.active { return 1; }
         TICKS += 1;
-        if TICKS % 200 == 0 {
+        if TICKS <= 10 || TICKS % 200 == 0 {
             let mut sp = SerialPort::com1();
-            let _ = writeln!(sp, "[LE] tick={} EIP={:08X} ESP={:08X} EAX={:08X} CS={:04X} PE={}", TICKS, sess.runner.cpu.eip, sess.runner.cpu.esp, sess.runner.cpu.eax, sess.runner.cpu.cs.sel, sess.runner.cpu.pe() as u8);
+            let lin = sess.runner.cpu.cs.desc.base.wrapping_add(sess.runner.cpu.eip);
+            let b0 = sess.runner.mem.read_u8(lin);
+            let b1 = sess.runner.mem.read_u8(lin+1);
+            let b2 = sess.runner.mem.read_u8(lin+2);
+            let b3 = sess.runner.mem.read_u8(lin+3);
+            let b4 = sess.runner.mem.read_u8(lin+4);
+            let b5 = sess.runner.mem.read_u8(lin+5);
+            let _ = writeln!(sp, "[LE] tick={} EIP={:08X} ESP={:08X} EAX={:08X} EBX={:08X} ECX={:08X} EDX={:08X} CS={:04X} base={:08X} PE={} B={:02X} {:02X} {:02X} {:02X} {:02X} {:02X}", TICKS, sess.runner.cpu.eip, sess.runner.cpu.esp, sess.runner.cpu.eax, sess.runner.cpu.ebx, sess.runner.cpu.ecx, sess.runner.cpu.edx, sess.runner.cpu.cs.sel, sess.runner.cpu.cs.desc.base, sess.runner.cpu.pe() as u8, b0,b1,b2,b3,b4,b5);
         }
         for _ in 0..steps {
             let int = sess.runner.step();
